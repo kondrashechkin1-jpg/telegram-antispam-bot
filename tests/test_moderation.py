@@ -74,6 +74,7 @@ async def test_regular_ladder(case):
         "delete_and_warn_regular_first", "delete_and_warn_regular",
         "delete_and_mute", "delete_and_mute"]
     assert case.member()["total_violations"] == 4
+    assert [r["execution_status"] for r in case.history()] == [None, None, "success", "success"]
     assert case.tg.restrict_chat_member.await_count == 2
     args = case.tg.restrict_chat_member.await_args.kwargs
     assert args["until_date"] == case.now + timedelta(hours=24)
@@ -90,6 +91,7 @@ async def test_newcomer_ladder(case):
     assert [r["action"] for r in case.history()] == ["delete_only_new", "delete_and_ban"]
     assert case.member()["newcomer_violations"] == 2
     assert case.member()["violations"] == 0
+    assert case.history()[-1]["execution_status"] == "success"
     case.tg.ban_chat_member.assert_awaited_once_with(-100, 42, revoke_messages=False)
     case.tg.send_message.assert_not_awaited()
 
@@ -154,16 +156,19 @@ async def test_failed_sanction_not_announced(case, new):
     method.side_effect = Forbidden("denied")
     await repeat(case, 2 if new else 3)
     method.assert_awaited_once()
+    assert case.history()[-1]["execution_status"] == "failed"
     assert case.tg.send_message.await_count == (0 if new else 2)
     assert case.history()[-1]["action"] == ("delete_and_ban" if new else "delete_and_mute")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="R2: failed mute recorded as mute")
 async def test_failed_mute_distinguished(case):
     case.tg.restrict_chat_member.side_effect = Forbidden("denied")
     await repeat(case, 3)
     row = dict(case.history()[-1])
-    assert row["action"] != "delete_and_mute" or row.get("execution_status") == "failed"
+    assert row["execution_status"] == "failed"
+    case.tg.restrict_chat_member.side_effect = None
+    await repeat(case, 1)
+    assert [r["execution_status"] for r in case.history()][-2:] == ["failed", "success"]
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="R3: admin test increments real counter")

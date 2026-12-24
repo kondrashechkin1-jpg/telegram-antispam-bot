@@ -59,7 +59,7 @@ class MemoryPool:
           chat_id, user_id, violations DEFAULT 0, newcomer_violations DEFAULT 0,
           last_violation_at, PRIMARY KEY(chat_id,user_id));
         CREATE TABLE moderation_history (
-          chat_id, user_id, message_id, message_text, reason, violation_type,
+          id INTEGER PRIMARY KEY, execution_status, chat_id, user_id, message_id, message_text, reason, violation_type,
           decision_source, action, occurred_at, expires_at, ai_confidence);
         CREATE TABLE ai_request_budget (month, day, update_id INTEGER PRIMARY KEY);
         """)

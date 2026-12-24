@@ -407,6 +407,9 @@ async def init_db(app):
             expires_at TIMESTAMPTZ,
             ai_confidence DOUBLE PRECISION
         )''')
+        # NULL for legacy rows and actions without a ban or mute.
+        await conn.execute('''ALTER TABLE moderation_history
+            ADD COLUMN IF NOT EXISTS execution_status TEXT''')
         await conn.execute('''CREATE INDEX IF NOT EXISTS moderation_history_occurred_idx
             ON moderation_history (occurred_at)''')
         await conn.execute('''CREATE INDEX IF NOT EXISTS moderation_history_user_idx
@@ -818,17 +821,20 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 action = action_for(violations, locked_newcomer)
                 expires_at = (now + timedelta(hours=MUTE_HOURS)
                               if action == 'delete_and_mute' else None)
-                await conn.execute('''INSERT INTO moderation_history
+                sanction = action in ('delete_and_ban', 'delete_and_mute') and not is_admin
+                history_id = await conn.fetchval('''INSERT INTO moderation_history
                     (chat_id, user_id, message_id, message_text, reason,
-                     violation_type, decision_source, action, occurred_at, expires_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)''',
+                     violation_type, decision_source, action, occurred_at, expires_at, execution_status)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id''',
                     chat.id, user.id, message.message_id, body[:1600], reasons,
-                    'advertising_suspected', source, action, now, expires_at)
+                    'advertising_suspected', source, action, now, expires_at,
+                    'pending' if sanction else None)
         logger.info('Deleted | user=%s | violations=%s | newcomer=%s | action=%s',
                     user.id, violations, locked_newcomer, action)
         if is_admin:
             logger.info('Admin test: deletion only, no penalties or notices')
             return
+        status = 'success'
         try:
             if action == 'delete_and_ban':
                 await context.bot.ban_chat_member(chat.id, user.id, revoke_messages=False)
@@ -841,7 +847,13 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
         except Exception:
             logger.exception('Failed to enforce %s | user=%s', action, user.id)
-            return  # Do not announce a punishment that failed.
+            status = 'failed'
+        if sanction:
+            async with pool.acquire() as conn:
+                await conn.execute('''UPDATE moderation_history
+                    SET execution_status=$2 WHERE id=$1''', history_id, status)
+            if status == 'failed':
+                return  # Do not announce a punishment that failed.
         await send_notice(context, chat.id, user, action)
     except Exception:
         logger.exception('Message processing failed | chat=%s | user=%s', chat.id, user.id)
