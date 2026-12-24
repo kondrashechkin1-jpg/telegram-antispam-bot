@@ -93,7 +93,7 @@ async def check(ai):
     (899, 99, True), (900, 100, False),
 ])
 async def test_count_limits(ai, monthly, daily, allowed):
-    ai.pool.db.executemany("INSERT INTO ai_request_budget VALUES (?,?,?)", [
+    ai.pool.db.executemany("INSERT INTO ai_request_budget (month, day, update_id) VALUES (?,?,?)", [
         ("2026-05", "2026-05-10" if i < daily else "2026-05-09", i + 100)
         for i in range(monthly)])
     result = await check(ai)

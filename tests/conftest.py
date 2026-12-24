@@ -18,7 +18,7 @@ with patch.dict(os.environ, {
     "DRY_RUN": "true", "TEST_ADMINS": "false", "TEST_FORCE_REGULAR": "false",
     "TEST_FORCE_REGULAR_USER_ID": "0", "TEST_FORCE_REGULAR_CHAT_ID": "0",
     "AI_SHADOW_ENABLED": "false", "AI_MODERATION_ENABLED": "false",
-    "OPENAI_API_KEY": "",
+    "OPENAI_API_KEY": "", "OPENAI_MODEL": "gpt-5-nano",
 }):
     import bot
 
@@ -31,6 +31,9 @@ class Clock(datetime):
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("OPENAI_"):
+            monkeypatch.delenv(name)
     def blocked(*args, **kwargs):
         pytest.fail("Unexpected network, polling or PostgreSQL access")
 
@@ -61,7 +64,7 @@ class MemoryPool:
         CREATE TABLE moderation_history (
           id INTEGER PRIMARY KEY, execution_status, chat_id, user_id, message_id, message_text, reason, violation_type,
           decision_source, action, occurred_at, expires_at, ai_confidence);
-        CREATE TABLE ai_request_budget (month, day, update_id INTEGER PRIMARY KEY);
+        CREATE TABLE ai_request_budget (month, day, update_id INTEGER PRIMARY KEY, model TEXT, reserved_micro INTEGER DEFAULT 5000, estimated_micro INTEGER);
         """)
 
     @asynccontextmanager
@@ -102,7 +105,7 @@ def case(monkeypatch):
     telegram.get_chat_member.return_value = NS(status=ChatMemberStatus.MEMBER)
     telegram.send_message.return_value = NS(message_id=101)
     tasks = []
-    app = NS(bot_data={"db": pool}, create_task=Mock(
+    app = NS(bot=telegram, bot_data={"db": pool}, create_task=Mock(
         side_effect=lambda coro, **kw: tasks.append(coro)))
     ctx = NS(application=app, bot=telegram)
     msg = NS(text="Быстрые деньги", caption=None, entities=[], caption_entities=[],
@@ -112,6 +115,7 @@ def case(monkeypatch):
 
     http = AsyncMock()
     http.__aenter__.return_value = http
+    http.get.return_value = httpx.Response(200, request=httpx.Request("GET", "https://example.invalid"), json={"id": bot.AI_MODEL})
     monkeypatch.setattr(httpx, "AsyncClient", Mock(return_value=http))
 
     def verdict(spam=True, intent=True, quoted=False, confidence=0.95):

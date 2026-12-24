@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import ai_support
 import asyncpg
 import httpx
 from telegram import ChatPermissions, Update, __version__ as PTB_VERSION
@@ -43,13 +44,12 @@ HISTORY_RETENTION_DAYS = 30
 AI_SHADOW_ENABLED = os.getenv('AI_SHADOW_ENABLED', 'false').lower() == 'true'
 AI_MODERATION_ENABLED = os.getenv('AI_MODERATION_ENABLED', 'false').lower() == 'true'
 OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '').strip().strip('\"').strip("'")
-AI_MODEL = 'gpt-5-nano'
+AI_MODEL = ai_support.selected_model()
 # Strict request-count safeguard plus conservative per-request cost reservation.
 # Not a provider-side financial guarantee; also keep auto-recharge disabled.
 AI_MAX_REQUESTS_MONTH = 900
 AI_MAX_REQUESTS_DAY = 100
 AI_MONTHLY_RESERVED_USD_LIMIT = 4.50
-AI_RESERVE_USD_PER_REQUEST = 0.005
 AI_MAX_BODY_CHARS = 1600
 
 # Diagnostics only. No extra getUpdates calls and no message text/token logging.
@@ -193,31 +193,13 @@ def build_message_context(message, body):
 
 async def ai_shadow_check(message, body, update_id, app):
     # Independent fail-open observer.
-    if not (AI_SHADOW_ENABLED or AI_MODERATION_ENABLED) or not OPENAI_API_KEY:
+    if not (AI_SHADOW_ENABLED or AI_MODERATION_ENABLED) or not await ai_support.available(app, AI_MODEL, OPENAI_API_KEY):
         return None
     pool = app.bot_data['db']
     # Serialize budget reservations across concurrent handlers AND deployments via DB.
-    month = datetime.now(timezone.utc).strftime('%Y-%m')
-    day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    day = datetime.now(timezone.utc).date().isoformat()
+    month = day[:7]
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute('SELECT pg_advisory_xact_lock($1)', 81827142)
-                monthly = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
-                    WHERE month=$1''', month)
-                daily = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
-                    WHERE day=$1''', day)
-                if (monthly >= AI_MAX_REQUESTS_MONTH or daily >= AI_MAX_REQUESTS_DAY
-                    or (monthly + 1) * AI_RESERVE_USD_PER_REQUEST > AI_MONTHLY_RESERVED_USD_LIMIT):
-                    logger.warning('AI_BUDGET_STOP | month=%s | day=%s | month_calls=%s | day_calls=%s',
-                                   month, day, monthly, daily)
-                    return
-                inserted = await conn.fetchval('''INSERT INTO ai_request_budget
-                    (month, day, update_id) VALUES ($1, $2, $3)
-                    ON CONFLICT (update_id) DO NOTHING RETURNING update_id''', month, day, update_id)
-                if inserted is None:
-                    logger.info('AI_DUPLICATE_SKIP | update=%s | NO_ACTION', update_id)
-                    return
         context_data = build_message_context(message, body)
         payload = json.dumps(context_data, ensure_ascii=False)
         instructions = (
@@ -263,20 +245,54 @@ async def ai_shadow_check(message, body, update_id, app):
                          'confidence', 'reason'],
             'additionalProperties': False,
         }
+        request = {
+            'model': AI_MODEL, 'instructions': instructions, 'input': payload,
+            'max_output_tokens': 1200,
+            'text': {'format': {'type': 'json_schema', 'name': 'spam_verdict',
+                                'strict': True, 'schema': response_schema}},
+        }
+        if AI_MODEL == 'gpt-5-nano':
+            request['reasoning'] = {'effort': 'minimal'}
+        prices = ai_support.rates(AI_MODEL)
+        reserve = ai_support.reserve_micro(prices, request)
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute('SELECT pg_advisory_xact_lock($1)', 81827142)
+                monthly = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
+                    WHERE month=$1''', month)
+                daily = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
+                    WHERE day=$1''', day)
+                reserved = await conn.fetchval('''SELECT COALESCE(SUM(reserved_micro), 0)
+                    FROM ai_request_budget WHERE month=$1''', month)
+                if (monthly >= AI_MAX_REQUESTS_MONTH or daily >= AI_MAX_REQUESTS_DAY
+                    or reserved + reserve > round(AI_MONTHLY_RESERVED_USD_LIMIT * 1_000_000)):
+                    logger.warning('AI_BUDGET_STOP | month=%s | day=%s | month_calls=%s | day_calls=%s',
+                                   month, day, monthly, daily)
+                    return
+                inserted = await conn.fetchval('''INSERT INTO ai_request_budget
+                    (month, day, update_id, model, reserved_micro) VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (update_id) DO NOTHING RETURNING update_id''', month, day, update_id, AI_MODEL, reserve)
+                if inserted is None:
+                    logger.info('AI_DUPLICATE_SKIP | update=%s | NO_ACTION', update_id)
+                    return
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.post('https://api.openai.com/v1/responses',
-                headers={'Authorization': 'Bearer ' + OPENAI_API_KEY},
-                json={'model': AI_MODEL, 'instructions': instructions,
-                      'input': payload, 'max_output_tokens': 1200,
-                      'reasoning': {'effort': 'minimal'},
-                      'text': {'format': {'type': 'json_schema',
-                                          'name': 'spam_verdict',
-                                          'strict': True, 'schema': response_schema}}})
+                headers={'Authorization': 'Bearer ' + OPENAI_API_KEY}, json=request)
             response.raise_for_status()
             data = response.json()
         output = ''.join(part.get('text', '') for item in data.get('output', [])
                          for part in item.get('content', []) if part.get('type') == 'output_text')
         usage = data.get('usage') or {}
+        inputs, outputs = usage.get('input_tokens'), usage.get('output_tokens')
+        if all(type(n) is int and n >= 0 for n in (inputs, outputs)):
+            estimate = ai_support.cost_micro(prices, inputs, outputs)
+            async with pool.acquire() as conn:
+                await conn.execute('''UPDATE ai_request_budget SET estimated_micro=$2,
+                    reserved_micro=CASE WHEN reserved_micro<$2 THEN $2 ELSE reserved_micro END
+                    WHERE update_id=$1''', update_id, estimate)
+        if data.get('status', 'completed') != 'completed':
+            await ai_support.alert(app, AI_MODEL, 'незавершённый ответ')
+            return
         logger.info('AI_SHADOW_RESPONSE | update=%s | response_status=%s | output_items=%s | text_chars=%s | output_tokens=%s | NO_ACTION',
                     update_id, data.get('status', 'unknown'), len(data.get('output') or []),
                     len(output), usage.get('output_tokens'))
@@ -284,6 +300,7 @@ async def ai_shadow_check(message, body, update_id, app):
             logger.warning('AI_SHADOW_EMPTY | update=%s | response_status=%s | incomplete_reason=%s | NO_ACTION',
                            update_id, data.get('status', 'unknown'),
                            (data.get('incomplete_details') or {}).get('reason', 'unknown'))
+            await ai_support.alert(app, AI_MODEL, 'ошибка формата ответа')
             return
         cleaned = output.strip()
         if cleaned.startswith('```'):
@@ -293,8 +310,10 @@ async def ai_shadow_check(message, body, update_id, app):
         except json.JSONDecodeError:
             logger.warning('AI_SHADOW_JSON_INVALID | update=%s | text_chars=%s | response_status=%s | NO_ACTION',
                            update_id, len(output), data.get('status', 'unknown'))
+            await ai_support.alert(app, AI_MODEL, 'ошибка формата ответа')
             return
         if (not isinstance(result, dict)
+            or set(result) != set(response_schema['required'])
             or any(not isinstance(result.get(k), bool) for k in
                    ('message_spam', 'quoted_spam', 'intentional_promotion'))
             or isinstance(result.get('confidence'), bool)
@@ -302,6 +321,7 @@ async def ai_shadow_check(message, body, update_id, app):
             or not 0 <= result['confidence'] <= 1
             or not isinstance(result.get('reason'), str)):
             logger.warning('AI_SHADOW_SCHEMA_INVALID | update=%s | NO_ACTION', update_id)
+            await ai_support.alert(app, AI_MODEL, 'ошибка формата ответа')
             return
         # The caller decides whether to moderate. No action occurs inside this function.
         logger.info('AI_QUOTE_SHADOW | update=%s | message_spam=%s | quoted_spam=%s | '
@@ -335,7 +355,11 @@ async def ai_shadow_check(message, body, update_id, app):
             pass
         logger.warning('AI_SHADOW_HTTP_ERROR | update=%s | status=%s | api_type=%s | api_code=%s | api_param=%s | NO_ACTION',
                        update_id, status, error_type, error_code, error_param)
+        if status in (400, 401, 403, 404, 429):
+            app.bot_data.update(ai_visible=False, ai_check_after=time.monotonic() + 300)
+        await ai_support.alert(app, AI_MODEL, f'HTTP {status}')
     except Exception as exc:
+        await ai_support.alert(app, AI_MODEL, type(exc).__name__)
         # Never log headers, tokens, request body, or response body.
         logger.warning('AI_SHADOW_ERROR | update=%s | type=%s | NO_ACTION',
                        update_id, type(exc).__name__)
@@ -433,6 +457,10 @@ async def init_db(app):
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         ''')
+        await conn.execute('''ALTER TABLE ai_request_budget
+            ADD COLUMN IF NOT EXISTS model TEXT,
+            ADD COLUMN IF NOT EXISTS reserved_micro BIGINT NOT NULL DEFAULT 5000,
+            ADD COLUMN IF NOT EXISTS estimated_micro BIGINT''')
         await conn.execute('''ALTER TABLE moderation_simulation
             ADD COLUMN IF NOT EXISTS newcomer_violations INTEGER NOT NULL DEFAULT 0''')
         await conn.execute('''ALTER TABLE moderation_simulation
@@ -442,6 +470,8 @@ async def init_db(app):
             await conn.execute('DELETE FROM moderation_simulation WHERE chat_id=$1', ALLOWED_CHAT_ID)
             logger.info('DRY_RUN simulation counters reset for test group')
     logger.info('PostgreSQL connected | DRY_RUN=%s | TEST_ADMINS=%s', DRY_RUN, TEST_ADMINS)
+    if AI_MODERATION_ENABLED or AI_SHADOW_ENABLED:
+        await ai_support.available(app, AI_MODEL, OPENAI_API_KEY)
     logger.info('DIAG_READY | instance=%s | bot_id=%s | username=%s | chat=%s | '
                 'DRY_RUN=%s | TEST_ADMINS=%s', DIAG_INSTANCE, app.bot.id,
                 app.bot.username, ALLOWED_CHAT_ID, DRY_RUN, TEST_ADMINS)
