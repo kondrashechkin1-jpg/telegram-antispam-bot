@@ -797,6 +797,9 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             logger.exception('Could not delete message %s; no penalty recorded', message.message_id)
             return
+        if is_admin:
+            logger.info('Admin test: deletion only, no penalties or notices')
+            return
         # Atomic counters and audit record. Only record confirmed deletions.
         async with pool.acquire() as conn:
             async with conn.transaction():
@@ -821,7 +824,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 action = action_for(violations, locked_newcomer)
                 expires_at = (now + timedelta(hours=MUTE_HOURS)
                               if action == 'delete_and_mute' else None)
-                sanction = action in ('delete_and_ban', 'delete_and_mute') and not is_admin
+                sanction = action in ('delete_and_ban', 'delete_and_mute')
                 history_id = await conn.fetchval('''INSERT INTO moderation_history
                     (chat_id, user_id, message_id, message_text, reason,
                      violation_type, decision_source, action, occurred_at, expires_at, execution_status)
@@ -831,9 +834,6 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     'pending' if sanction else None)
         logger.info('Deleted | user=%s | violations=%s | newcomer=%s | action=%s',
                     user.id, violations, locked_newcomer, action)
-        if is_admin:
-            logger.info('Admin test: deletion only, no penalties or notices')
-            return
         status = 'success'
         try:
             if action == 'delete_and_ban':

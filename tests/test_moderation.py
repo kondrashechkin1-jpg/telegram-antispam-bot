@@ -171,11 +171,14 @@ async def test_failed_mute_distinguished(case):
     assert [r["execution_status"] for r in case.history()][-2:] == ["failed", "success"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="R3: admin test increments real counter")
 async def test_admin_deletion_only(case, monkeypatch):
     monkeypatch.setattr(bot, "TEST_ADMINS", True)
     case.tg.get_chat_member.return_value.status = Status.ADMINISTRATOR
     await case.process()
+    case.msg.delete.assert_awaited_once()
+    case.tg.send_message.assert_not_awaited()
+    assert not case.history()
+    assert case.member()["violations"] == 0
     assert case.member()["total_violations"] == 0
 
 
