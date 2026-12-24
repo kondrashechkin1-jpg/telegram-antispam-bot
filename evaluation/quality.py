@@ -44,7 +44,8 @@ def baseline():
         r.update(expected=action(labels, msg.quote), heuristic="violation" if flagged else "allow",
                  score=score, reasons=reasons, heuristic_ms=elapsed, status="not_run", luna="",
                  luna_ms=None, input_tokens=None, output_tokens=None, cached_tokens=None,
-                 cost_usd=None, confidence=None)
+                 cost_usd=None, confidence=None, attempts=0, retry_after_s=0,
+                 cooldown_until=0, rate_limited=None)
         for key in LABELS:
             r["expected_" + key] = labels[key]
             r["luna_" + key] = None
@@ -84,9 +85,10 @@ def report(rows, folder):
             writer.writerow(dict(r, heuristic_result=outcome(r, "heuristic"), luna_result=outcome(r, "luna")))
     paired = [r for r in rows if r["luna"]]
     attempted = [r for r in rows if r["status"] != "not_run"]
+    attempts = sum(max(1, r["attempts"]) for r in attempted)
     lines = ["# Оценка антиспама на 100 синтетических сообщениях", "",
-             f"Валидные ответы Luna — {len(paired)} из 100. Попытки — {len(attempted)}. "
-             f"Без вердикта после попытки — {len(attempted)-len(paired)}.",
+             f"Валидные ответы Luna — {len(paired)} из 100. Попытки — {attempts}. "
+             f"Без вердикта после попытки — {attempts-len(paired)}.",
              "Положительный класс — нарушение автора. Удаление цитаты без санкции не считается нарушением.",
              "Контекст — обычный участник, не первое сообщение. Эвристика видит текст автора.",
              "Прочерк означает неопределённую метрику. p95 по верхнему рангу. "
@@ -103,10 +105,10 @@ def report(rows, folder):
     lines += ["", "## Токены и стоимость", ""]
     known = [r for r in attempted if r["cost_usd"] is not None]
     if known:
-        lines.append(f"С учётом usage для {len(known)} из {len(attempted)} попыток. "
+        lines.append(f"С учётом usage для {len(known)} из {attempts} попыток. "
                      f"Вход {sum(r['input_tokens'] for r in known)}, выход {sum(r['output_tokens'] for r in known)}. "
                      f"Расчёт по заданным ставкам {sum(r['cost_usd'] for r in known):.8f} USD.")
-    if len(known) < len(attempted):
+    if len(known) < attempts:
         lines.append("Нет полного usage. Итоговая стоимость неизвестна.")
     if not attempted:
         lines.append("Запросов к Luna не было. Потрачено $0 и 0 токенов. Сравнение пока недоступно.")
