@@ -1,3 +1,6 @@
+import pytest
+from unittest.mock import AsyncMock
+from types import SimpleNamespace
 import json
 from decimal import Decimal
 
@@ -52,34 +55,62 @@ async def test_full_offline_replay(ai, monkeypatch, tmp_path):
     assert "Эвристика на парах" in (tmp_path / "report.md").read_text()
 
 
-async def test_paid_guards(tmp_path, monkeypatch):
-    from contextlib import asynccontextmanager
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    prices = (Decimal(2), Decimal(10), Decimal(1))
-    monkeypatch.setattr(run, "config", lambda: ("offline", "test", prices))
+@pytest.fixture
+def service(monkeypatch):
+    for k, v in dict(EVAL_ENV="test", RAILWAY_ENVIRONMENT_ID="env-test",
+                     RAILWAY_ENVIRONMENT_NAME="test", RAILWAY_SERVICE_NAME="luna-evaluation",
+                     RAILWAY_GIT_BRANCH="test/reliability-stage-1", EVAL_CONFIRM="LUNA-100").items():
+        monkeypatch.setenv(k, v)
     monkeypatch.setattr(run.bot, "AI_MODEL", run.MODEL)
-    monkeypatch.setattr(run.bot, "OPENAI_API_KEY", "")
-    monkeypatch.setattr(run.bot, "AI_SHADOW_ENABLED", False)
     monkeypatch.setattr(ai_support, "available", AsyncMock(return_value=True))
     monkeypatch.setattr(run, "score", AsyncMock())
-    connection = AsyncMock()
+    return Decimal(2), Decimal(10), Decimal(1)
 
-    @asynccontextmanager
-    async def acquire():
-        yield connection
 
-    @asynccontextmanager
-    async def pool(*args, **kwargs):
-        yield SimpleNamespace(acquire=acquire)
+@pytest.mark.parametrize("key,bad", [
+    ("EVAL_CONFIRM", ""), ("EVAL_CONFIRM", "luna-100"), ("RAILWAY_ENVIRONMENT_NAME", "production"),
+    ("RAILWAY_ENVIRONMENT_NAME", ""), ("RAILWAY_ENVIRONMENT_ID", ""), ("EVAL_ENV", "prod"),
+    ("RAILWAY_SERVICE_NAME", "bot"), ("RAILWAY_GIT_BRANCH", "main"),
+])
+async def test_refuse_unsafe_environment(service, monkeypatch, key, bad):
+    monkeypatch.setenv(key, bad)
+    with pytest.raises(SystemExit):
+        await run.run(SimpleNamespace(mode="run"))
+    ai_support.available.assert_not_awaited()
+    run.score.assert_not_awaited()
 
-    monkeypatch.setattr(run.asyncpg, "create_pool", pool)
-    for mode, consent, spent, remaining in [
-        ("check", "LUNA-100", 0, 100), ("run", "no", 0, 100),
-        ("run", "LUNA-100", 999999, 100), ("run", "LUNA-100", 0, 0),
-    ]:
-        connection.fetchval.side_effect = [True, spent, [], remaining]
-        monkeypatch.setattr("builtins.input", lambda prompt: consent)
-        await run.run(SimpleNamespace(mode=mode, out=tmp_path))
-        run.score.assert_not_awaited()
+
+async def test_db_marker_required(service):
+    conn = AsyncMock()
+    conn.fetchrow.return_value = None
+    with pytest.raises(SystemExit):
+        await run.restore(conn, baseline(), "env-test", service, "run")
+    conn.execute.assert_not_awaited()
+    ai_support.available.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode,spent,remaining", [
+    ("check", 0, 100), ("run", 999999, 100), ("run", 0, 0)])
+async def test_paid_guards(service, mode, spent, remaining):
+    conn = AsyncMock()
+    conn.fetchval.return_value = remaining
+    await run.evaluate(conn, baseline(), service, "", mode, spent)
+    run.score.assert_not_awaited()
+
+
+async def test_restore_and_logs(service, tmp_path, capsys):
+    conn = AsyncMock()
+    conn.fetchval.side_effect = [True, run.specification(baseline(), service)]
+    conn.fetch.return_value = [
+        dict(update_id=-1, model=run.MODEL, cost=10, result=json.dumps({"status":"ok","luna":"allow"})),
+        dict(update_id=-2, model=run.MODEL, cost=5000, result=None)]
+    rows = baseline()
+    spent = await run.restore(conn, rows, "env-test", service, "run")
+    assert spent == 5010
+    assert rows[0]["luna"] == "allow"
+    assert rows[1]["status"] == "reserved_no_result"
+    run.emit(rows, tmp_path, "interrupted")
+    output = capsys.readouterr().out
+    assert output.count("EVAL_ROW ") == 100
+    assert "EVAL_REPORT |Luna|Все|1|" in output
+    assert "reserved_no_result" in output

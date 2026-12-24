@@ -1,0 +1,4 @@
+[deploy]
+startCommand = "python -u -m evaluation.run run --out /tmp/luna-stage2"
+restartPolicyType = "NEVER"
+numReplicas = 1

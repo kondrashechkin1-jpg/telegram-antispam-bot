@@ -1,7 +1,11 @@
-"""Run as python -m evaluation.run. Paid mode requires interactive consent."""
+"""Run as python -m evaluation.run. Paid mode requires EVAL_CONFIRM=LUNA-100."""
 import argparse
 import asyncio
+import hashlib
 import json
+import logging
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 import os
 import time
 from decimal import Decimal
@@ -62,16 +66,124 @@ async def score(row, app, prices):
             row["luna_"+key] = labels[key]
 
 
+def validate_environment(mode):
+    env_id = os.getenv("RAILWAY_ENVIRONMENT_ID", "").strip()
+    if (os.getenv("EVAL_ENV") != "test"
+            or os.getenv("RAILWAY_ENVIRONMENT_NAME", "").lower() not in {"test", "testing", "staging"}
+            or not env_id or env_id == "REPLACE_TEST_ENVIRONMENT_ID"
+            or os.getenv("RAILWAY_SERVICE_NAME") != "luna-evaluation"
+            or os.getenv("RAILWAY_GIT_BRANCH") != "test/reliability-stage-1"):
+        raise SystemExit("Ожидается отдельный сервис luna-evaluation тестовой ветки в test/testing/staging.")
+    if mode == "run" and os.getenv("EVAL_CONFIRM") != "LUNA-100":
+        raise SystemExit("Запуск запрещён без EVAL_CONFIRM=LUNA-100.")
+    return env_id
+
+
 def config():
     key = os.getenv("OPENAI_API_KEY", "").strip().strip('"').strip("'")
     dsn = os.getenv("EVAL_TEST_DATABASE_URL", "")
     rates = ai_support.rates(MODEL)
     if not key or not rates or not dsn or os.getenv("EVAL_ENV") != "test":
         raise SystemExit("Нужны тестовая среда, API-ключ, тестовая БД и обе ставки Luna.")
+    url = urlsplit(dsn)
+    if (url.scheme not in {"postgres", "postgresql"} or not url.hostname
+            or not url.hostname.endswith(".railway.internal") or url.query or url.fragment):
+        raise SystemExit("Требуется внутренний адрес тестовой PostgreSQL без параметров.")
     cached = Decimal(os.getenv("OPENAI_LUNA_CACHED_USD_PER_MILLION", str(rates[0])))
     if not cached.is_finite() or not 0 <= cached <= rates[0]:
         raise SystemExit("Проверьте тариф кеша.")
     return key, dsn, (*rates, cached)
+
+
+class LockedSession:
+    """Use the same session for the evaluation lock and all bot budget writes."""
+    def __init__(self, conn):
+        self.conn = conn
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
+def specification(rows, prices):
+    requests = [bot.build_ai_request(bot.build_message_context(message(r), r["message"]))
+                for r in rows]
+    labels = [{k: v for k, v in r.items() if k.startswith("expected") or k in ("id", "category")} for r in rows]
+    content = json.dumps([labels, requests], sort_keys=True)
+    return json.dumps(dict(model=MODEL, rates=list(map(str, prices)),
+                           fingerprint=hashlib.sha256(content.encode()).hexdigest()))
+
+
+async def restore(conn, rows, env_id, prices, mode):
+    guard = await conn.fetchrow("""SELECT run_spec FROM public.luna_stage2_guard
+        WHERE singleton AND environment_id=$1 AND db_name=current_database()""", env_id)
+    if guard is None:
+        raise SystemExit("Отсутствует привязка тестовой БД к этому окружению.")
+    if not await conn.fetchval("SELECT pg_try_advisory_lock(81827143)"):
+        raise SystemExit("Оценка уже запущена.")
+    spec = specification(rows, prices)
+    saved = await conn.fetchval("SELECT run_spec FROM public.luna_stage2_guard WHERE singleton")
+    if saved and json.loads(saved) != json.loads(spec):
+        raise SystemExit("Изменились тарифы, запросы или разметка.")
+    records = await conn.fetch("""SELECT b.update_id, b.model,
+        COALESCE(b.estimated_micro, b.reserved_micro) AS cost, r.result
+        FROM public.ai_request_budget b LEFT JOIN public.luna_stage2_results r USING(update_id)
+        WHERE b.update_id BETWEEN -100 AND -1""")
+    spent = 0
+    for record in records:
+        if record["model"] != MODEL or record["cost"] is None or record["cost"] < 0:
+            raise SystemExit("Некорректная запись бюджета оценки.")
+        spent += record["cost"]
+        row = rows[-record["update_id"]-1]
+        if record["result"] is None:
+            # A crash after reservation must never cause an automatic second POST.
+            row["status"] = "reserved_no_result"
+        else:
+            row.update(json.loads(record["result"]))
+    if mode == "run" and not saved:
+        await conn.execute("""UPDATE public.luna_stage2_guard SET run_spec=$1::jsonb
+            WHERE singleton AND run_spec IS NULL""", spec)
+    return spent
+
+
+def emit(rows, folder, reason):
+    report(rows, folder)
+    print("EVAL_STOP", reason)
+    for row in rows:
+        print("EVAL_ROW", json.dumps(row, ensure_ascii=False))
+    for line in (folder / "report.md").read_text(encoding="utf8").splitlines():
+        print("EVAL_REPORT", line)
+
+
+async def evaluate(conn, rows, prices, key, mode, spent):
+    remaining = await conn.fetchval("""SELECT 100-count(*) FROM public.ai_request_budget
+        WHERE day=to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')""")
+    print(f"EVAL_CHECK model={MODEL} prices={prices} daily_left={remaining} accounted_micro={spent}")
+    if all(r["status"] != "not_run" for r in rows):
+        return "all_reserved"
+    if remaining <= 0:
+        return "daily_limit"
+    app = NS(bot_data={"db": LockedSession(conn)})
+    if not await ai_support.available(app, MODEL, key):
+        raise SystemExit("GET /v1/models/gpt-6-luna не подтвердил доступ.")
+    if mode == "check":
+        print("EVAL_READY")
+        return "check_only"
+    for r in sorted(rows, key=lambda r: (r["id"]-1) % 20):
+        if r["status"] != "not_run":
+            continue
+        if spent + reserve(r, prices) > LIMIT:
+            return "stage_budget"
+        await score(r, app, prices)
+        if r["status"] == "not_run":
+            return "budget_or_access"
+        await conn.execute("""INSERT INTO public.luna_stage2_results(update_id,result)
+            VALUES ($1,$2::jsonb)""", -r["id"], json.dumps(r, ensure_ascii=False))
+        print("EVAL_SAVED", r["id"], r["status"], r["luna"], flush=True)
+        if not r["luna"] or r["cost_usd"] is None:
+            return "api_or_usage_error"
+        spent += ai_support.cost_micro(prices, r["input_tokens"], r["output_tokens"])
+    return "finished"
 
 
 async def run(args):
@@ -79,69 +191,23 @@ async def run(args):
     if args.mode == "offline":
         report(rows, args.out)
         return
+    env_id = validate_environment(args.mode)
     key, dsn, prices = config()
-    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "").lower() in ("production", "prod"):
-        raise SystemExit("Production запрещён.")
     bot.AI_MODEL, bot.OPENAI_API_KEY, bot.AI_SHADOW_ENABLED = MODEL, key, True
     os.environ.pop("OPENAI_OWNER_CHAT_ID", None)
-    app = NS(bot_data={})
-    if not await ai_support.available(app, MODEL, key):
-        raise SystemExit("GET /v1/models/gpt-6-luna не подтвердил доступ.")
-    async with asyncpg.create_pool(dsn, min_size=1, max_size=2) as pool:
-        app.bot_data["db"] = pool
+    logging.getLogger("bot").setLevel(logging.WARNING)
+    async with asyncpg.create_pool(dsn, min_size=1, max_size=1,
+                                   server_settings={"search_path": "public"}) as pool:
         async with pool.acquire() as conn:
-            # Separate session lock serializes evaluators. The bot's normal transaction
-            # still enforces its own daily, monthly and monetary limits on every POST.
-            if not await conn.fetchval("SELECT pg_try_advisory_lock(81827143)"):
-                raise SystemExit("Оценка уже запущена.")
-            spent = await conn.fetchval("""SELECT COALESCE(SUM(COALESCE(estimated_micro,
-                reserved_micro)),0) FROM ai_request_budget WHERE update_id BETWEEN -100 AND -1""")
-            used = set(await conn.fetchval("""SELECT COALESCE(array_agg(-update_id), ARRAY[]::bigint[])
-                FROM ai_request_budget WHERE update_id BETWEEN -100 AND -1"""))
-            remaining = await conn.fetchval("""SELECT 100-count(*) FROM ai_request_budget
-                WHERE day=to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')""")
-            print(f"{MODEL} доступна. USD/млн вход, выход, кеш: {prices}. "
-                  f"Остаток сегодня {remaining}, использовано примеров {len(used)}, "
-                  f"учтено {spent/LIMIT:.6f} USD. Следующий запрос резервирует до "
-                  f"{max(reserve(r, prices) for r in rows)/LIMIT:.6f} USD.")
-            if args.mode == "check" or remaining <= 0 or len(used) == 100:
-                return
-            args.out.mkdir(parents=True, exist_ok=True)
-            checkpoint = args.out / "progress.json"
-            if checkpoint.exists():
-                previous = json.loads(checkpoint.read_text(encoding="utf8"))
-                if previous["prices"] != list(map(str, prices)):
-                    raise SystemExit("Изменились тарифы.")
-                for r in rows:
-                    saved = previous["rows"][r["id"]-1]
-                    if any(saved[k] != r[k] for k in ("id", "message", "visible_quote", "expected")):
-                        raise SystemExit("Изменилась выборка.")
-                    if saved["status"] != "not_run":
-                        r.update(saved)
-            if used != {r["id"] for r in rows if r["status"] != "not_run"}:
-                raise SystemExit("Бюджет и progress.json расходятся. Проверьте каталог результатов.")
-            if input("Подтверждаете проверенные тарифы и запуск на тестовой БД до 100 запросов и $1? Введите LUNA-100: ") != "LUNA-100":
-                return
-            # Interleave categories so that an early stop does not exclude the last groups.
-            for r in sorted(rows, key=lambda r: (r["id"]-1) % 20):
-                if r["id"] in used:
-                    continue
-                if spent + reserve(r, prices) > LIMIT:
-                    print("Недостаточно бюджета этапа.")
-                    break
-                await score(r, app, prices)
-                if r["status"] == "not_run":
-                    print("Запрос не отправлен. Проверьте лимиты и доступ.")
-                    break
-                tmp = checkpoint.with_suffix(".tmp")
-                tmp.write_text(json.dumps(dict(prices=list(map(str, prices)), rows=rows),
-                                          ensure_ascii=False), encoding="utf8")
-                tmp.replace(checkpoint)
-                report(rows, args.out)
-                print(r["id"], r["status"])
-                if not r["luna"] or r["cost_usd"] is None:
-                    break
-                spent += ai_support.cost_micro(prices, r["input_tokens"], r["output_tokens"])
+            spent = await restore(conn, rows, env_id, prices, args.mode)
+            reason = "interrupted"
+            try:
+                reason = await evaluate(conn, rows, prices, key, args.mode, spent)
+            finally:
+                if args.mode == "run":
+                    emit(rows, args.out, reason)
+            if reason == "api_or_usage_error":
+                raise SystemExit("Остановка после ошибки API или отсутствия usage.")
 
 
 if __name__ == "__main__":
