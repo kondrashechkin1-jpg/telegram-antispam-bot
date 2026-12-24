@@ -13,19 +13,6 @@ def response(status, data):
     return httpx.Response(status, request=httpx.Request("GET", "https://example.invalid"), json=data)
 
 
-@pytest.fixture
-def luna(ai, monkeypatch):
-    monkeypatch.setenv("OPENAI_MODEL", "gpt-6-luna")
-    monkeypatch.setattr(bot, "AI_MODEL", ai_support.selected_model())
-    monkeypatch.setenv("OPENAI_OWNER_CHAT_ID", "12345")
-    # Synthetic prices for unit tests only.
-    monkeypatch.setenv("OPENAI_LUNA_INPUT_USD_PER_MILLION", "2")
-    monkeypatch.setenv("OPENAI_LUNA_OUTPUT_USD_PER_MILLION", "10")
-    httpx.AsyncClient.return_value.get.return_value = response(200, {"id": "gpt-6-luna"})
-    ai.msg.text = "Сегодня вечером встреча"
-    return ai
-
-
 async def check(case):
     return await bot.ai_shadow_check(case.msg, case.msg.text, 7, case.ctx.application)
 

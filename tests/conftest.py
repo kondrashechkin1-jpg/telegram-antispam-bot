@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
+import ai_support
 import httpx
 import pytest
 from telegram.constants import ChatMemberStatus
@@ -54,6 +55,7 @@ class MemoryPool:
         self.db.create_function("NOW", 0, lambda: Clock.now(timezone.utc).isoformat())
         self.db.create_function("pg_advisory_xact_lock", 1, lambda key: None)
         self.db.executescript("""
+        CREATE TABLE moderation_updates (chat_id, update_id, PRIMARY KEY(chat_id, update_id));
         CREATE TABLE group_members (
           chat_id, user_id, joined_at, last_message_at, message_count DEFAULT 0,
           violations DEFAULT 0, newcomer_violations DEFAULT 0, last_violation_at,
@@ -145,3 +147,17 @@ def ai(case, monkeypatch):
     monkeypatch.setattr(bot, "OPENAI_API_KEY", "offline-only")
     case.verdict()
     return case
+
+
+@pytest.fixture
+def luna(ai, monkeypatch):
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-6-luna")
+    monkeypatch.setattr(bot, "AI_MODEL", ai_support.selected_model())
+    monkeypatch.setenv("OPENAI_OWNER_CHAT_ID", "12345")
+    # Synthetic prices for unit tests only.
+    monkeypatch.setenv("OPENAI_LUNA_INPUT_USD_PER_MILLION", "2")
+    monkeypatch.setenv("OPENAI_LUNA_OUTPUT_USD_PER_MILLION", "10")
+    httpx.AsyncClient.return_value.get.return_value = httpx.Response(
+        200, request=httpx.Request("GET", "https://example.invalid"), json={"id": "gpt-6-luna"})
+    ai.msg.text = "Сегодня вечером встреча"
+    return ai

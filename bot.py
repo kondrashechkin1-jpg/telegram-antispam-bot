@@ -379,6 +379,9 @@ async def cleanup_history_loop(app):
                 result = await conn.execute('''DELETE FROM moderation_history
                     WHERE occurred_at < NOW() - ($1 * INTERVAL '1 day')''',
                     HISTORY_RETENTION_DAYS)
+                await conn.execute('''DELETE FROM moderation_updates
+                    WHERE processed_at < NOW() - ($1 * INTERVAL '1 day')''',
+                    HISTORY_RETENTION_DAYS)
             logger.info('HISTORY_CLEANUP | %s', result)
         except asyncio.CancelledError:
             raise
@@ -387,11 +390,18 @@ async def cleanup_history_loop(app):
         await asyncio.sleep(24 * 60 * 60)
 
 
-async def init_db(app):
-    logger.info('DIAG_STAGE | instance=%s | stage=db_connect', DIAG_INSTANCE)
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
-    app.bot_data['db'] = pool
-    async with pool.acquire() as conn:
+async def migrate_schema(conn):
+    # PostgreSQL rolls back all DDL and data changes together on failure.
+    async with conn.transaction():
+        await conn.execute("SET LOCAL lock_timeout = '5s'")
+        await conn.execute("SET LOCAL statement_timeout = '60s'")
+        await conn.execute("""CREATE TABLE IF NOT EXISTS moderation_updates (
+            chat_id BIGINT NOT NULL, update_id BIGINT NOT NULL,
+            processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (chat_id, update_id)
+        )""")
+        await conn.execute("""CREATE INDEX IF NOT EXISTS moderation_updates_time_idx
+                              ON moderation_updates(processed_at)""")
         await conn.execute('''
             CREATE TABLE IF NOT EXISTS group_members (
                 chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
@@ -475,6 +485,18 @@ async def init_db(app):
             # Simulation starts fresh after every deployment; production counts are untouched.
             await conn.execute('DELETE FROM moderation_simulation WHERE chat_id=$1', ALLOWED_CHAT_ID)
             logger.info('DRY_RUN simulation counters reset for test group')
+
+
+async def init_db(app):
+    logger.info('DIAG_STAGE | instance=%s | stage=db_connect', DIAG_INSTANCE)
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+    app.bot_data['db'] = pool
+    try:
+        async with pool.acquire() as conn:
+            await migrate_schema(conn)
+    except BaseException:
+        await pool.close()
+        raise
     logger.info('PostgreSQL connected | DRY_RUN=%s | TEST_ADMINS=%s', DRY_RUN, TEST_ADMINS)
     if AI_MODERATION_ENABLED or AI_SHADOW_ENABLED:
         await ai_support.available(app, AI_MODEL, OPENAI_API_KEY)
@@ -678,7 +700,15 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pool = context.application.bot_data['db']
         logger.info('DIAG_STAGE | instance=%s | update=%s | stage=db_record',
                     DIAG_INSTANCE, update.update_id)
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            # Claim once before any external side effect. A new edit has a new update_id.
+            claimed = await conn.fetchval("""
+                INSERT INTO moderation_updates (chat_id, update_id) VALUES ($1, $2)
+                ON CONFLICT (chat_id, update_id) DO NOTHING RETURNING update_id
+            """, chat.id, update.update_id)
+            if claimed is None:
+                logger.info('DIAG_SKIP | update=%s | reason=duplicate', update.update_id)
+                return
             record = await conn.fetchrow('''
                 INSERT INTO group_members (chat_id, user_id, last_message_at, message_count)
                 VALUES ($1, $2, NOW(), 1)
