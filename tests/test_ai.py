@@ -61,6 +61,7 @@ async def test_no_key(ai, monkeypatch):
     await ai.process()
     ai.post.assert_not_awaited()
     assert ai.history()[0]["decision_source"] == "heuristic"
+    assert ai.history()[0]["ai_confidence"] is None
 
 
 @pytest.mark.parametrize("error", [401, 429, 500, "timeout", "bad_json", "empty",
@@ -79,6 +80,7 @@ async def test_api_failure_falls_back(ai, error):
     await ai.process()
     ai.post.assert_awaited_once()
     assert ai.history()[0]["decision_source"] == "heuristic"
+    assert ai.history()[0]["ai_confidence"] is None
     assert ai.pool.query("SELECT COUNT(*) FROM ai_request_budget").fetchone()[0] == 1
 
 
@@ -119,6 +121,7 @@ async def test_budget_stop_uses_rules(ai, monkeypatch):
     await ai.process()
     ai.post.assert_not_awaited()
     assert ai.history()[0]["decision_source"] == "heuristic"
+    assert ai.history()[0]["ai_confidence"] is None
 
 
 async def test_low_confidence_current_behavior(ai):
@@ -128,7 +131,6 @@ async def test_low_confidence_current_behavior(ai):
     assert ai.history()[0]["decision_source"] == "ai"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="R4: confidence missing from history")
 async def test_confidence_saved(ai):
     ai.verdict(confidence=0.87)
     await ai.process()

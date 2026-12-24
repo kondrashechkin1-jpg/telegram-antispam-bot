@@ -827,11 +827,12 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sanction = action in ('delete_and_ban', 'delete_and_mute')
                 history_id = await conn.fetchval('''INSERT INTO moderation_history
                     (chat_id, user_id, message_id, message_text, reason,
-                     violation_type, decision_source, action, occurred_at, expires_at, execution_status)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id''',
+                     violation_type, decision_source, action, occurred_at, expires_at, execution_status, ai_confidence)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id''',
                     chat.id, user.id, message.message_id, body[:1600], reasons,
                     'advertising_suspected', source, action, now, expires_at,
-                    'pending' if sanction else None)
+                    'pending' if sanction else None,
+                    ai_result['confidence'] if ai_result is not None else None)
         logger.info('Deleted | user=%s | violations=%s | newcomer=%s | action=%s',
                     user.id, violations, locked_newcomer, action)
         status = 'success'
