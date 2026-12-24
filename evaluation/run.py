@@ -5,7 +5,6 @@ import hashlib
 import json
 import logging
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 import os
 import time
 from decimal import Decimal
@@ -16,6 +15,7 @@ import asyncpg
 import httpx
 
 import ai_support
+from evaluation.database import TEST_ENVIRONMENT, connection_settings, verify_database
 from evaluation.quality import LABELS, action, baseline, bot, message, report
 
 MODEL = "gpt-6-luna"
@@ -67,10 +67,10 @@ async def score(row, app, prices):
 
 
 def validate_environment(mode):
-    env_id = os.getenv("RAILWAY_ENVIRONMENT_ID", "").strip()
+    env_id = os.getenv("RAILWAY_ENVIRONMENT_ID", "")
     if (os.getenv("EVAL_ENV") != "test"
             or os.getenv("RAILWAY_ENVIRONMENT_NAME", "").lower() not in {"test", "testing", "staging"}
-            or not env_id or env_id == "REPLACE_TEST_ENVIRONMENT_ID"
+            or env_id != TEST_ENVIRONMENT
             or os.getenv("RAILWAY_SERVICE_NAME") != "luna-evaluation"
             or os.getenv("RAILWAY_GIT_BRANCH") != "test/reliability-stage-1"):
         raise SystemExit("Ожидается отдельный сервис luna-evaluation тестовой ветки в test/testing/staging.")
@@ -81,18 +81,13 @@ def validate_environment(mode):
 
 def config():
     key = os.getenv("OPENAI_API_KEY", "").strip().strip('"').strip("'")
-    dsn = os.getenv("EVAL_TEST_DATABASE_URL", "")
     rates = ai_support.rates(MODEL)
-    if not key or not rates or not dsn or os.getenv("EVAL_ENV") != "test":
+    if not key or not rates or os.getenv("EVAL_ENV") != "test":
         raise SystemExit("Нужны тестовая среда, API-ключ, тестовая БД и обе ставки Luna.")
-    url = urlsplit(dsn)
-    if (url.scheme not in {"postgres", "postgresql"} or not url.hostname
-            or not url.hostname.endswith(".railway.internal") or url.query or url.fragment):
-        raise SystemExit("Требуется внутренний адрес тестовой PostgreSQL без параметров.")
     cached = Decimal(os.getenv("OPENAI_LUNA_CACHED_USD_PER_MILLION", str(rates[0])))
     if not cached.is_finite() or not 0 <= cached <= rates[0]:
         raise SystemExit("Проверьте тариф кеша.")
-    return key, dsn, (*rates, cached)
+    return key, (*rates, cached)
 
 
 class LockedSession:
@@ -187,18 +182,23 @@ async def evaluate(conn, rows, prices, key, mode, spent):
 
 
 async def run(args):
-    rows = baseline()
     if args.mode == "offline":
-        report(rows, args.out)
+        report(baseline(), args.out)
         return
     env_id = validate_environment(args.mode)
-    key, dsn, prices = config()
-    bot.AI_MODEL, bot.OPENAI_API_KEY, bot.AI_SHADOW_ENABLED = MODEL, key, True
-    os.environ.pop("OPENAI_OWNER_CHAT_ID", None)
-    logging.getLogger("bot").setLevel(logging.WARNING)
-    async with asyncpg.create_pool(dsn, min_size=1, max_size=1,
+    settings = connection_settings()
+    async with asyncpg.create_pool(**settings, min_size=1, max_size=1, command_timeout=30,
                                    server_settings={"search_path": "public"}) as pool:
         async with pool.acquire() as conn:
+            await verify_database(conn, settings["database"], args.mode == "prepare")
+            if args.mode == "prepare":
+                print("EVAL_DB_READY")
+                return
+            key, prices = config()
+            bot.AI_MODEL, bot.OPENAI_API_KEY, bot.AI_SHADOW_ENABLED = MODEL, key, True
+            os.environ.pop("OPENAI_OWNER_CHAT_ID", None)
+            logging.getLogger("bot").setLevel(logging.WARNING)
+            rows = baseline()
             spent = await restore(conn, rows, env_id, prices, args.mode)
             reason = "interrupted"
             try:
@@ -212,9 +212,14 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("offline", "check", "run"), default="offline", nargs="?")
+    parser.add_argument("mode", choices=("offline", "railway", "prepare", "check", "run"), default="offline", nargs="?")
     parser.add_argument("--out", type=Path, required=True)
     try:
-        asyncio.run(run(parser.parse_args()))
+        args = parser.parse_args()
+        if args.mode == "railway":
+            args.mode = os.getenv("EVAL_MODE", "prepare")
+            if args.mode not in {"prepare", "check", "run"}:
+                parser.error("EVAL_MODE must be prepare, check or run")
+        asyncio.run(run(args))
     except Exception as exc:
         raise SystemExit(f"Остановка: {type(exc).__name__}") from None

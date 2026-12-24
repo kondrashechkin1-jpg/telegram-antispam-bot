@@ -1,100 +1,108 @@
 # Одноразовая оценка Luna в Railway
 
-Используйте отдельный сервис без Telegram, HTTP-порта, cron и тома.
-Вне Railway доступен автономный расчёт без сети и БД
+Подготовка, проверка и оценка запускаются через настройки отдельного сервиса.
+SSH, ручные SQL-команды, том, HTTP-порт и Telegram не требуются.
+Для локальной базовой линии без сети и БД используйте
+`python -m evaluation.run offline --out /tmp/heuristic`.
+
+## 1. Выбор окружения и источника
+
+1. Откройте тестовое окружение с ID `71fccca7-cf71-4658-8667-a90a234b01f2`.
+   Допустимы имена test, testing, staging без учёта регистра. В нём должны
+   находиться тестовый бот и его PostgreSQL с существующей public.ai_request_budget.
+   Отдельный бюджет создавать нельзя. Не подключайте рабочую БД.
+2. Создайте Empty Service с именем `luna-evaluation`. До подключения репозитория
+   укажите безопасную Start Command для подготовки из раздела 3. Выберите одну
+   реплику, Restart Policy Never, отключите автодеплой при push. Не задавайте
+   cron и healthcheck. Не копируйте BOT_TOKEN и конфигурацию действующего бота.
+3. Заполните Variables из раздела 2. Подключите GitHub-репозиторий
+   telegram-antispam-bot, ветку `test/reliability-stage-1`, корень репозитория,
+   Railpack с requirements.txt и Config File Path `/evaluation/railway.toml`.
+   Перед Deploy проверьте итоговую Start Command. Должен запускаться
+   evaluation.run railway, никогда bot.py. Настройки файла имеют приоритет.
+   Если используете файл, оставьте режимы под управлением EVAL_MODE.
+
+## 2. Переменные сервиса оценки
+
+Используйте Railway Reference Variables. В примерах замените TestBot и Postgres
+на имена существующих сервисов тестового бота и его PostgreSQL. Берите адрес
+из сервиса бота, остальные сведения независимо из сервиса БД. Не подставляйте
+вручную метаданные Railway. При недоступности ссылки подготовка остановится.
+
+| Переменная | Значение при первом Deploy |
+|---|---|
+| EVAL_ENV | test |
+| EVAL_MODE | prepare |
+| EVAL_TEST_DATABASE_URL | `${{TestBot.DATABASE_URL}}` |
+| EVAL_DB_PROJECT_ID | `${{Postgres.RAILWAY_PROJECT_ID}}` |
+| EVAL_DB_ENVIRONMENT_ID | `${{Postgres.RAILWAY_ENVIRONMENT_ID}}` |
+| EVAL_DB_PRIVATE_DOMAIN | `${{Postgres.RAILWAY_PRIVATE_DOMAIN}}` |
+| EVAL_DB_NAME | `${{Postgres.PGDATABASE}}` |
+
+RAILWAY_PROJECT_ID, RAILWAY_ENVIRONMENT_ID, RAILWAY_ENVIRONMENT_NAME,
+RAILWAY_SERVICE_NAME и RAILWAY_GIT_BRANCH предоставляет Railway.
+Доверие основано на системных переменных и прямых ссылках Railway. PostgreSQL
+самостоятельно не удостоверяет принадлежность Railway. Ожидается внутренний
+адрес *.railway.internal на порту 5432 без параметров подключения.
+
+## 3. Подготовка и повторный запуск
+
+Команда в evaluation/railway.toml
 
 ```sh
-python -m evaluation.run offline --out /tmp/heuristic
+python -u -m evaluation.run railway --out /tmp/luna-stage2
 ```
 
-## 1. Привязка тестовой БД
+Без EVAL_MODE используется prepare. Если используете явные команды вместо
+конфигурационного файла, команду подготовки можно задать так
 
-В Railway выберите окружение **test**, **testing** или **staging**. Получите
-его ID из RAILWAY_ENVIRONMENT_ID тестового сервиса. Это ID окружения,
-отличный от ID проекта и сервиса. В этом окружении должна находиться
-PostgreSQL тестового бота с уже созданной public.ai_request_budget.
-Не копируйте production и не создавайте отдельную таблицу бюджета.
-
-В SQL-клиенте именно тестовой PostgreSQL откройте [prepare_test.sql](prepare_test.sql),
-замените REPLACE_TEST_ENVIRONMENT_ID на этот ID и выполните файл один раз.
-Он проверит схему бюджета и создаст две таблицы для оценки. Повторное
-выполнение не заменяет привязку и не стирает результаты. Проверьте
-
-```sql
-SELECT environment_id, db_name, current_database() FROM public.luna_stage2_guard;
+```sh
+python -u -m evaluation.run prepare --out /tmp/luna-stage2
 ```
 
-Должна быть одна строка с ID тестового окружения и именем этой БД.
-Не выполняйте подготовительный SQL в рабочей БД. Скрипт запуска сам
-никогда не создаёт привязку.
+Нажмите Deploy. В логах ожидается EVAL_DB_READY и выход с кодом 0. В этом
+режиме OpenAI не вызывается даже при наличии ключа и подтверждения.
+Проверки идентификаторов, адреса и имени БД предшествуют созданию таблиц.
+В одной транзакции под блокировкой проверяется существующий бюджет, создаются
+отсутствующие luna_stage2_guard и luna_stage2_results и фиксируется привязка.
+Повторный Deploy сохраняет результаты, run_spec и бюджет. Чужая или пустая
+существующая привязка блокирует подготовку. При ошибке проверьте настройки
+и права на создание таблиц в public. Не удаляйте таблицы для обхода ошибки.
 
-## 2. Настройка сервиса
+## 4. Проверка OpenAI и отдельный платный режим
 
-1. В тестовом окружении создайте **Empty Service** с именем **luna-evaluation**.
-   Сначала укажите безопасную Start Command для проверки, пока источник
-   кода ещё не подключён. Не клонируйте настройки Telegram-сервиса.
-2. Укажите Restart Policy **Never**, одну реплику, отключите автодеплой
-   при push. Не ставьте healthcheck, расписание или публичный домен.
-   Для проверки используйте команду ниже без подключения конфигурационного
-   файла, поскольку он задаёт режим run.
-3. Добавьте переменные из таблицы. Первую проверку выполняйте без EVAL_CONFIRM.
-4. Подключите репозиторий telegram-antispam-bot к сервису, выберите
-   test/reliability-stage-1 и корень репозитория. Проверьте наличие коммита
-   этапа в GitHub. Используйте Python/Railpack с requirements.txt.
-   Если Railway предлагает автоматический первый деплой, сначала сверьте
-   ветку и Start Command. Не допускайте запуска python bot.py.
-5. Запустите проверку вручную. В логах ожидаются EVAL_CHECK и EVAL_READY.
-   Команда делает GET метаданных, проверяет БД и тарифы без генерации.
-   Если лимит исчерпан или все ID заняты, генерация недоступна.
+Для проверки метаданных после успешной подготовки добавьте переменные
+
+| Переменная | Значение |
+|---|---|
+| OPENAI_API_KEY | Секрет тестового проекта через Railway Variables |
+| OPENAI_LUNA_INPUT_USD_PER_MILLION | Подтверждённая ставка входа в USD за миллион |
+| OPENAI_LUNA_OUTPUT_USD_PER_MILLION | Подтверждённая ставка выхода |
+| OPENAI_LUNA_CACHED_USD_PER_MILLION | Необязательно. По умолчанию полная входная ставка |
+
+Задайте EVAL_MODE=check, оставьте EVAL_CONFIRM пустым и выполните Deploy.
+В логах EVAL_CHECK и после GET метаданных EVAL_READY. При исчерпанном
+суточном лимите или занятых 100 ID проверка может завершиться до GET.
+Генерация в check отключена. Эквивалентная команда без файла конфигурации
 
 ```sh
 python -u -m evaluation.run check --out /tmp/luna-stage2
 ```
 
-| Переменная | Значение |
-|---|---|
-| EVAL_ENV | test |
-| EVAL_TEST_DATABASE_URL | Ссылка на внутренний DATABASE_URL тестового PostgreSQL, например `${{Postgres.DATABASE_URL}}` для сервиса Postgres. Хост должен оканчиваться на .railway.internal, без query и fragment |
-| OPENAI_API_KEY | Секрет тестового проекта через Railway Variables |
-| OPENAI_LUNA_INPUT_USD_PER_MILLION | Подтверждённая ставка входа в USD за миллион |
-| OPENAI_LUNA_OUTPUT_USD_PER_MILLION | Подтверждённая ставка выхода |
-| OPENAI_LUNA_CACHED_USD_PER_MILLION | Необязательно. Без неё кеш оценивается по полной входной ставке |
-| EVAL_CONFIRM | Только для платного запуска, строго LUNA-100 |
-
-Не переносите BOT_TOKEN, DATABASE_URL, OPENAI_OWNER_CHAT_ID или другие переменные
-бота. RAILWAY_ENVIRONMENT_NAME, RAILWAY_ENVIRONMENT_ID, RAILWAY_SERVICE_NAME
-и RAILWAY_GIT_BRANCH должны поставляться самой Railway. Если проверка не проходит,
-исправьте выбор окружения, ветки или сервиса. Не переопределяйте метаданные вручную.
-
-## 3. Ручной старт и возобновление
-
-Сверьте ставки с [тарифами](https://openai.com/api/pricing/) тестового проекта.
-После согласования платного запуска задайте в Settings → Config File Path
-`/evaluation/railway.toml` и добавьте EVAL_CONFIRM=LUNA-100.
-Конфигурация задаёт одну реплику, NEVER и команду
+Только после отдельного разрешения платного запуска и сверки тарифов задайте
+одновременно EVAL_MODE=run и EVAL_CONFIRM=LUNA-100. Эквивалентная команда
 
 ```sh
 python -u -m evaluation.run run --out /tmp/luna-stage2
 ```
 
-Примените эти изменения одним ручным Deploy. Если путь конфигурации недоступен,
-задайте эту Start Command и Never вручную. Процесс завершается сам. Состояние
-Stopped/Completed после успешной работы нормально. Отключённый автодеплой
-и отсутствие cron важны отдельно от политики рестартов. После завершения
-уберите EVAL_CONFIRM до следующего согласованного запуска.
+Выполняйте Deploy вручную. После завершения уберите EVAL_CONFIRM и верните
+EVAL_MODE=prepare. Never запрещает рестарт процесса, но не новый Deploy.
 
 В Logs ищите EVAL_SAVED (запись результата), EVAL_STOP (причина завершения),
 EVAL_ROW (JSON по каждому из 100 ID, включая not_run), EVAL_REPORT (Markdown).
 CSV и Markdown в /tmp/luna-stage2 временны. Источник прогресса — PostgreSQL.
-Для получения сохранённых результатов в SQL-клиенте выполните
-
-```sql
-SELECT -b.update_id AS example_id, b.reserved_micro, b.estimated_micro, r.result
-FROM public.ai_request_budget b
-LEFT JOIN public.luna_stage2_results r USING (update_id)
-WHERE b.update_id BETWEEN -100 AND -1 ORDER BY example_id;
-```
-
+Для повторного вывода используйте сохранённые логи Railway.
 После достижения лимита дождитесь его обновления по UTC и вручную повторите
 Deploy с теми же версиями кода, тарифами и БД. Для продолжения нужен EVAL_CONFIRM.
 Нет автоматических повторов при ошибках. Проверка отпечатка защищает от

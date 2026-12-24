@@ -1,8 +1,4 @@
--- Run manually in the TEST bot database only. Requires its existing budget table.
-BEGIN;
-SELECT update_id, day, month, reserved_micro, estimated_micro, model
-FROM public.ai_request_budget LIMIT 0;
-
+-- Executed only inside the validated transaction in evaluation/database.py.
 CREATE TABLE IF NOT EXISTS public.luna_stage2_guard (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     environment_id text NOT NULL,
@@ -15,8 +11,3 @@ CREATE TABLE IF NOT EXISTS public.luna_stage2_results (
     result jsonb NOT NULL,
     saved_at timestamptz NOT NULL DEFAULT now()
 );
--- Replace the placeholder with the Railway test environment ID before running.
-INSERT INTO public.luna_stage2_guard (environment_id, db_name)
-VALUES ('REPLACE_TEST_ENVIRONMENT_ID', current_database())
-ON CONFLICT (singleton) DO NOTHING;
-COMMIT;

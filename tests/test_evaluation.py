@@ -57,7 +57,7 @@ async def test_full_offline_replay(ai, monkeypatch, tmp_path):
 
 @pytest.fixture
 def service(monkeypatch):
-    for k, v in dict(EVAL_ENV="test", RAILWAY_ENVIRONMENT_ID="env-test",
+    for k, v in dict(EVAL_ENV="test", RAILWAY_ENVIRONMENT_ID=run.TEST_ENVIRONMENT,
                      RAILWAY_ENVIRONMENT_NAME="test", RAILWAY_SERVICE_NAME="luna-evaluation",
                      RAILWAY_GIT_BRANCH="test/reliability-stage-1", EVAL_CONFIRM="LUNA-100").items():
         monkeypatch.setenv(k, v)
@@ -114,3 +114,65 @@ async def test_restore_and_logs(service, tmp_path, capsys):
     assert output.count("EVAL_ROW ") == 100
     assert "EVAL_REPORT |Luna|Все|1|" in output
     assert "reserved_no_result" in output
+
+
+@pytest.fixture
+def railway(service, monkeypatch):
+    for key, value in dict(
+        RAILWAY_PROJECT_ID="project", EVAL_DB_PROJECT_ID="project",
+        EVAL_DB_ENVIRONMENT_ID=run.TEST_ENVIRONMENT,
+        EVAL_DB_PRIVATE_DOMAIN="pg.railway.internal", EVAL_DB_NAME="railway",
+        EVAL_TEST_DATABASE_URL="postgresql://user:sample@pg.railway.internal:5432/railway",
+    ).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("EVAL_CONFIRM")
+    pool = AsyncMock()
+    monkeypatch.setattr(run.asyncpg, "create_pool", pool)
+    return pool
+
+
+@pytest.mark.parametrize("key,value", [
+    ("RAILWAY_ENVIRONMENT_ID", "some-other-test"),
+    ("RAILWAY_ENVIRONMENT_ID", run.TEST_ENVIRONMENT+" "),
+    ("EVAL_DB_ENVIRONMENT_ID", "wrong"),
+    ("EVAL_DB_PROJECT_ID", "wrong"),
+    ("RAILWAY_PROJECT_ID", ""),
+    ("EVAL_DB_PRIVATE_DOMAIN", "other.railway.internal"),
+    ("EVAL_DB_NAME", "other"),
+    ("EVAL_TEST_DATABASE_URL", "postgresql://a:b@pg.railway.internal/railway?host=other"),
+    ("EVAL_TEST_DATABASE_URL", "postgresql://a:b@external.example/railway"),
+])
+async def test_refuse_before_connection(railway, monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit):
+        await run.run(SimpleNamespace(mode="prepare"))
+    railway.assert_not_called()
+    ai_support.available.assert_not_awaited()
+
+
+async def test_prepare_without_openai(railway, monkeypatch, capsys):
+    from unittest.mock import MagicMock
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(side_effect=["railway", False, True])
+    conn.execute = AsyncMock()
+    pool = MagicMock()
+    pool.return_value.__aenter__.return_value = MagicMock()
+    pool.return_value.__aenter__.return_value.acquire.return_value.__aenter__.return_value = conn
+    monkeypatch.setattr(run.asyncpg, "create_pool", pool)
+    monkeypatch.setattr(run, "config", lambda: pytest.fail("unexpected OpenAI configuration"))
+    await run.run(SimpleNamespace(mode="prepare"))
+    assert "EVAL_DB_READY" in capsys.readouterr().out
+    assert any("CREATE TABLE" in call.args[0] for call in conn.execute.await_args_list)
+    ai_support.available.assert_not_awaited()
+    run.score.assert_not_awaited()
+
+
+@pytest.mark.parametrize("answers", [["different"], ["railway", True, False]])
+async def test_wrong_database_or_existing_guard_no_writes(railway, answers):
+    from unittest.mock import MagicMock
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(side_effect=answers)
+    conn.execute = AsyncMock()
+    with pytest.raises(SystemExit):
+        await run.verify_database(conn, "railway", True)
+    assert all(call.args[0].startswith("SELECT") for call in conn.execute.await_args_list)
