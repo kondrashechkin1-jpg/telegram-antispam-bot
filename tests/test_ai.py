@@ -135,3 +135,18 @@ async def test_confidence_saved(ai):
     ai.verdict(confidence=0.87)
     await ai.process()
     assert ai.history()[0]["ai_confidence"] == 0.87
+
+
+async def test_openai_404_model_not_found(ai, caplog):
+    ai.post.return_value = httpx.Response(
+        404, request=httpx.Request("POST", "https://example.invalid"),
+        json={"error": {"type": "invalid_request_error", "code": "model_not_found",
+                        "message": "private error details"}},
+    )
+    await ai.process()
+    ai.post.assert_awaited_once()
+    assert "status=404" in caplog.text and "api_code=model_not_found" in caplog.text
+    assert "private error details" not in caplog.text
+    assert ai.history()[0]["decision_source"] == "heuristic"
+    assert ai.history()[0]["ai_confidence"] is None
+    assert ai.pool.query("SELECT COUNT(*) FROM ai_request_budget").fetchone()[0] == 1
