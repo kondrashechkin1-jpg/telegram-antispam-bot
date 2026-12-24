@@ -120,13 +120,12 @@ async def rejoin(case):
     assert case.pool.query("SELECT COUNT(*) FROM group_members").fetchone()[0] == 1
 
 
-async def test_rejoin_current_policy(case):
+async def test_rejoin_newcomer_policy(case):
     await rejoin(case)
     await case.process()
-    assert case.history()[0]["action"] == "delete_and_warn_regular_first"
+    assert case.history()[0]["action"] == "delete_only_new"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="R1: previous join date retained")
 async def test_rejoin_starts_new_membership(case):
     await rejoin(case)
     assert case.member()["joined_at"] == case.now.isoformat()
@@ -182,3 +181,22 @@ async def test_warning_cleanup(case, monkeypatch):
     await case.tasks.pop()
     sleep.assert_awaited_once_with(60)
     case.tg.delete_message.assert_awaited_once_with(-100, 101)
+
+
+async def test_duplicate_and_stale_join_preserve_history(case):
+    await rejoin(case)
+    await case.process()
+    before = dict(case.member())
+    history = case.history()
+    assert before["newcomer_violations"] == before["total_violations"] == 1
+    assert len(history) == 1
+    await bot.joined(case.update, case.ctx)
+    case.msg.chat_id = -100
+    case.msg.new_chat_members = [case.update.effective_user]
+    case.msg.date = case.now - timedelta(days=2)
+    await bot.service_join(case.update, case.ctx)
+    assert dict(case.member()) == before
+    case.msg.date = case.now + timedelta(days=2)
+    await bot.service_join(case.update, case.ctx)
+    assert dict(case.member()) == {**before, "joined_at": case.msg.date.isoformat()}
+    assert case.history() == history

@@ -467,7 +467,8 @@ async def save_join(chat_id, user_id, joined_at, pool):
             INSERT INTO group_members (chat_id, user_id, joined_at)
             VALUES ($1, $2, $3)
             ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                joined_at=COALESCE(group_members.joined_at, EXCLUDED.joined_at)
+                joined_at=EXCLUDED.joined_at
+            WHERE group_members.joined_at IS NULL OR group_members.joined_at < EXCLUDED.joined_at
         ''', chat_id, user_id, joined_at)
     logger.info('Member joined | user=%s', user_id)
 
