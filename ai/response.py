@@ -1,8 +1,8 @@
 import json
+import logging
 import re
 
 from services.owner import alert
-import logging
 
 logger = logging.getLogger(__name__)
 

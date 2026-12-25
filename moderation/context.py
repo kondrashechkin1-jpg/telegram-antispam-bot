@@ -1,5 +1,6 @@
 from config import constants
 from config.constants import AI_MAX_BODY_CHARS
+
 from .patterns import URL_RE
 
 

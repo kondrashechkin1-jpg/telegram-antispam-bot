@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 from datetime import timezone
@@ -9,11 +10,11 @@ from config.settings import rates
 from database import budget
 from moderation.context import build_message_context
 from services.owner import alert
+
 from .availability import available
 from .budget import cost_micro, reserve_micro, reserve_request
 from .request import build_ai_request
 from .response import validate
-import logging
 
 logger = logging.getLogger(__name__)
 

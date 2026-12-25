@@ -1,6 +1,7 @@
-import time
-from config import settings
 import logging
+import time
+
+from config import settings
 
 logger = logging.getLogger(__name__)
 
