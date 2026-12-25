@@ -91,3 +91,12 @@ def rates(model):
     except InvalidOperation:
         pass
     return None
+
+
+@dataclass(frozen=True, repr=False)
+class Runtime(Settings):
+    """Per-call snapshot including the clock and existing budget overrides."""
+    datetime: type
+    AI_MAX_REQUESTS_DAY: int
+    AI_MAX_REQUESTS_MONTH: int
+    AI_MONTHLY_RESERVED_USD_LIMIT: float
