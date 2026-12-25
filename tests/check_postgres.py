@@ -96,6 +96,22 @@ async def verify(path):
                                             FROM group_members WHERE user_id=42""")) == (2, 2, 2)
         assert await pool.fetchval("SELECT count(*) FROM moderation_history WHERE user_id=42") == 2
         assert await pool.fetchval("SELECT execution_status FROM moderation_history WHERE message_id=102") == "success"
+        from dataclasses import replace
+        from ai.budget import reserve_request
+
+        cfg = replace(bot._runtime(), AI_MAX_REQUESTS_DAY=1)
+        results = await asyncio.gather(*(
+            reserve_request(cfg, pool, "2026-02", "2026-02-01", uid, 5000)
+            for uid in range(500, 508)))
+        assert sum(bool(result) for result in results) == 1
+        assert await pool.fetchval("SELECT sum(reserved_micro) FROM ai_request_budget WHERE month='2026-02'") == 5000
+        async with pool.acquire() as c:
+            await bot.migrate_schema(c)
+        assert await pool.fetchval("SELECT count(*) FROM moderation_updates") == 2
+        assert await pool.fetchval("SELECT total_violations FROM group_members WHERE user_id=42") == 2
+        assert await pool.fetchval("SELECT execution_status FROM moderation_history WHERE message_id=102") == "success"
+        assert await pool.fetchval("SELECT sum(reserved_micro) FROM ai_request_budget") == 15000
+        print("PASS budget contention and reapplication after moderation")
         print("PASS fresh, main upgrade, atomic rollback, repeat, old SQL, concurrent duplicate delivery")
 
 
