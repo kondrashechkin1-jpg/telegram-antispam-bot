@@ -76,12 +76,13 @@ def collect():
                 reserve = ai_support.reserve_micro((Decimal("0.25"), Decimal("2")), request)
                 requests.append((request, reserve))
 
-    sql = [node.value for node in ast.walk(ast.parse(Path("bot.py").read_bytes()))
+    sources = [Path("bot.py"), *Path("database").glob("*.py")]
+    sql = [node.value for path in sources for node in ast.walk(ast.parse(path.read_bytes()))
            if isinstance(node, ast.Constant) and isinstance(node.value, str)
            and any(word in node.value.upper() for word in
                    ("CREATE ", "ALTER ", "INSERT ", "UPDATE ", "DELETE FROM", "SELECT ", "SET LOCAL "))]
     print(json.dumps(dict(settings=snapshots, prices=prices, baseline=rows,
-                          requests=requests, sql_literals=sql), default=str))
+                          requests=requests, sql_literals=sorted(sql)), default=str))
 
 
 def snapshot(folder):

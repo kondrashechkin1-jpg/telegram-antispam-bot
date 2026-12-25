@@ -27,6 +27,9 @@ from telegram.error import Conflict
 from telegram.ext import ApplicationBuilder, ChatMemberHandler, ContextTypes, MessageHandler, TypeHandler, filters
 from telegram.request import HTTPXRequest
 
+from database import migrations, history, simulation, members, budget
+from database import pool as db_pool
+from database.members import save_join
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
@@ -256,21 +259,13 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
         reserve = ai_support.reserve_micro(prices, request)
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute('SELECT pg_advisory_xact_lock($1)', constants.AI_BUDGET_LOCK_ID)
-                monthly = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
-                    WHERE month=$1''', month)
-                daily = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
-                    WHERE day=$1''', day)
-                reserved = await conn.fetchval('''SELECT COALESCE(SUM(reserved_micro), 0)
-                    FROM ai_request_budget WHERE month=$1''', month)
+                monthly, daily, reserved = await budget.lock_usage(conn, month, day)
                 if (monthly >= AI_MAX_REQUESTS_MONTH or daily >= AI_MAX_REQUESTS_DAY
                     or reserved + reserve > round(AI_MONTHLY_RESERVED_USD_LIMIT * constants.MICRO_USD_PER_USD)):
                     logger.warning('AI_BUDGET_STOP | month=%s | day=%s | month_calls=%s | day_calls=%s',
                                    month, day, monthly, daily)
                     return
-                inserted = await conn.fetchval('''INSERT INTO ai_request_budget
-                    (month, day, update_id, model, reserved_micro) VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (update_id) DO NOTHING RETURNING update_id''', month, day, update_id, AI_MODEL, reserve)
+                inserted = await budget.insert(conn, month, day, update_id, AI_MODEL, reserve)
                 if inserted is None:
                     logger.info('AI_DUPLICATE_SKIP | update=%s | NO_ACTION', update_id)
                     return
@@ -285,10 +280,7 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
         inputs, outputs = usage.get('input_tokens'), usage.get('output_tokens')
         if all(type(n) is int and n >= 0 for n in (inputs, outputs)):
             estimate = ai_support.cost_micro(prices, inputs, outputs)
-            async with pool.acquire() as conn:
-                await conn.execute('''UPDATE ai_request_budget SET estimated_micro=$2,
-                    reserved_micro=CASE WHEN reserved_micro<$2 THEN $2 ELSE reserved_micro END
-                    WHERE update_id=$1''', update_id, estimate)
+            await budget.estimate_cost(pool, update_id, estimate)
         if data.get('status', 'completed') != 'completed':
             await ai_support.alert(app, AI_MODEL, 'незавершённый ответ')
             return
@@ -368,13 +360,7 @@ async def cleanup_history_loop(app):
     # Delete detailed evidence after 30 days; never touch member counters.
     while True:
         try:
-            async with app.bot_data['db'].acquire() as conn:
-                result = await conn.execute('''DELETE FROM moderation_history
-                    WHERE occurred_at < NOW() - ($1 * INTERVAL '1 day')''',
-                    HISTORY_RETENTION_DAYS)
-                await conn.execute('''DELETE FROM moderation_updates
-                    WHERE processed_at < NOW() - ($1 * INTERVAL '1 day')''',
-                    HISTORY_RETENTION_DAYS)
+            result = await history.cleanup(app.bot_data['db'])
             logger.info('HISTORY_CLEANUP | %s', result)
         except asyncio.CancelledError:
             raise
@@ -384,114 +370,12 @@ async def cleanup_history_loop(app):
 
 
 async def migrate_schema(conn):
-    # PostgreSQL rolls back all DDL and data changes together on failure.
-    async with conn.transaction():
-        await conn.execute("SET LOCAL lock_timeout = '5s'")
-        await conn.execute("SET LOCAL statement_timeout = '60s'")
-        await conn.execute("""CREATE TABLE IF NOT EXISTS moderation_updates (
-            chat_id BIGINT NOT NULL, update_id BIGINT NOT NULL,
-            processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (chat_id, update_id)
-        )""")
-        await conn.execute("""CREATE INDEX IF NOT EXISTS moderation_updates_time_idx
-                              ON moderation_updates(processed_at)""")
-        await conn.execute('''
-            CREATE TABLE IF NOT EXISTS group_members (
-                chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
-                joined_at TIMESTAMPTZ,
-                first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                last_message_at TIMESTAMPTZ,
-                message_count BIGINT NOT NULL DEFAULT 0,
-                violations INTEGER NOT NULL DEFAULT 0,
-                newcomer_violations INTEGER NOT NULL DEFAULT 0,
-                total_violations BIGINT NOT NULL DEFAULT 0,
-                last_violation_at TIMESTAMPTZ,
-                PRIMARY KEY (chat_id, user_id)
-            )
-        ''')
-        # Lock in whether the FIRST confirmed violation occurred in the first 24h.
-        # Existing records from the earlier version are migrated without data loss.
-        await conn.execute('''
-            ALTER TABLE group_members
-            ADD COLUMN IF NOT EXISTS first_violation_newcomer BOOLEAN
-        ''')
-        # Additive migration: preserve the existing lifetime violation count.
-        await conn.execute('''ALTER TABLE group_members
-            ADD COLUMN IF NOT EXISTS newcomer_violations INTEGER NOT NULL DEFAULT 0''')
-        await conn.execute('''ALTER TABLE group_members
-            ADD COLUMN IF NOT EXISTS total_violations BIGINT''')
-        await conn.execute('''UPDATE group_members SET total_violations=violations
-            WHERE total_violations IS NULL''')
-        await conn.execute('''ALTER TABLE group_members
-            ALTER COLUMN total_violations SET DEFAULT 0''')
-        await conn.execute('''ALTER TABLE group_members
-            ALTER COLUMN total_violations SET NOT NULL''')
-        await conn.execute('''CREATE TABLE IF NOT EXISTS moderation_history (
-            id BIGSERIAL PRIMARY KEY,
-            chat_id BIGINT NOT NULL,
-            user_id BIGINT NOT NULL,
-            message_id BIGINT,
-            message_text TEXT,
-            reason TEXT NOT NULL,
-            violation_type TEXT NOT NULL,
-            decision_source TEXT NOT NULL,
-            action TEXT NOT NULL,
-            occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            expires_at TIMESTAMPTZ,
-            ai_confidence DOUBLE PRECISION
-        )''')
-        # NULL for legacy rows and actions without a ban or mute.
-        await conn.execute('''ALTER TABLE moderation_history
-            ADD COLUMN IF NOT EXISTS execution_status TEXT''')
-        await conn.execute('''CREATE INDEX IF NOT EXISTS moderation_history_occurred_idx
-            ON moderation_history (occurred_at)''')
-        await conn.execute('''CREATE INDEX IF NOT EXISTS moderation_history_user_idx
-            ON moderation_history (chat_id, user_id, occurred_at DESC)''')
-        await conn.execute('''
-            CREATE TABLE IF NOT EXISTS moderation_simulation (
-                chat_id BIGINT NOT NULL,
-                user_id BIGINT NOT NULL,
-                violations INTEGER NOT NULL DEFAULT 0,
-                newcomer_violations INTEGER NOT NULL DEFAULT 0,
-                last_violation_at TIMESTAMPTZ,
-                first_violation_newcomer BOOLEAN,
-                PRIMARY KEY (chat_id, user_id)
-            )
-        ''')
-        await conn.execute('''
-            CREATE TABLE IF NOT EXISTS ai_request_budget (
-                update_id BIGINT PRIMARY KEY,
-                month TEXT NOT NULL,
-                day TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-        ''')
-        await conn.execute('''ALTER TABLE ai_request_budget
-            ADD COLUMN IF NOT EXISTS model TEXT,
-            ADD COLUMN IF NOT EXISTS reserved_micro BIGINT NOT NULL DEFAULT 5000,
-            ADD COLUMN IF NOT EXISTS estimated_micro BIGINT''')
-        await conn.execute('''ALTER TABLE moderation_simulation
-            ADD COLUMN IF NOT EXISTS newcomer_violations INTEGER NOT NULL DEFAULT 0''')
-        await conn.execute('''ALTER TABLE moderation_simulation
-            ADD COLUMN IF NOT EXISTS last_violation_at TIMESTAMPTZ''')
-        if DRY_RUN:
-            # Simulation starts fresh after every deployment; production counts are untouched.
-            await conn.execute('DELETE FROM moderation_simulation WHERE chat_id=$1', ALLOWED_CHAT_ID)
-            logger.info('DRY_RUN simulation counters reset for test group')
+    await migrations.migrate_schema(conn, DRY_RUN, ALLOWED_CHAT_ID)
 
 
 async def init_db(app):
     logger.info('DIAG_STAGE | instance=%s | stage=db_connect', DIAG_INSTANCE)
-    pool = await asyncpg.create_pool(
-        DATABASE_URL, min_size=constants.DB_POOL_MIN_SIZE, max_size=constants.DB_POOL_MAX_SIZE
-    )
-    app.bot_data['db'] = pool
-    try:
-        async with pool.acquire() as conn:
-            await migrate_schema(conn)
-    except BaseException:
-        await pool.close()
-        raise
+    await db_pool.connect(app, DATABASE_URL, migrate_schema)
     logger.info('PostgreSQL connected | DRY_RUN=%s | TEST_ADMINS=%s', DRY_RUN, TEST_ADMINS)
     if AI_MODERATION_ENABLED or AI_SHADOW_ENABLED:
         await ai_support.available(app, AI_MODEL, OPENAI_API_KEY)
@@ -512,21 +396,7 @@ async def close_db(app):
             except asyncio.CancelledError:
                 pass
     logger.info('DIAG_STOP | instance=%s', DIAG_INSTANCE)
-    pool = app.bot_data.get('db')
-    if pool:
-        await pool.close()
-
-
-async def save_join(chat_id, user_id, joined_at, pool):
-    async with pool.acquire() as conn:
-        await conn.execute('''
-            INSERT INTO group_members (chat_id, user_id, joined_at)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                joined_at=EXCLUDED.joined_at
-            WHERE group_members.joined_at IS NULL OR group_members.joined_at < EXCLUDED.joined_at
-        ''', chat_id, user_id, joined_at)
-    logger.info('Member joined | user=%s', user_id)
+    await db_pool.close(app)
 
 
 async def joined(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -695,22 +565,9 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pool = context.application.bot_data['db']
         logger.info('DIAG_STAGE | instance=%s | update=%s | stage=db_record',
                     DIAG_INSTANCE, update.update_id)
-        async with pool.acquire() as conn, conn.transaction():
-            # Claim once before any external side effect. A new edit has a new update_id.
-            claimed = await conn.fetchval("""
-                INSERT INTO moderation_updates (chat_id, update_id) VALUES ($1, $2)
-                ON CONFLICT (chat_id, update_id) DO NOTHING RETURNING update_id
-            """, chat.id, update.update_id)
-            if claimed is None:
-                logger.info('DIAG_SKIP | update=%s | reason=duplicate', update.update_id)
-                return
-            record = await conn.fetchrow('''
-                INSERT INTO group_members (chat_id, user_id, last_message_at, message_count)
-                VALUES ($1, $2, NOW(), 1)
-                ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                    last_message_at=NOW(), message_count=group_members.message_count+1
-                RETURNING joined_at, message_count, violations, newcomer_violations, last_violation_at, first_violation_newcomer
-            ''', chat.id, user.id)
+        record = await members.claim_message(pool, chat.id, user.id, update.update_id)
+        if record is None:
+            return
         score, obvious_ad, old, reasons = assess(message, body, record)
         suspicious = old or score >= constants.SPAM_SCORE_THRESHOLD or obvious_ad
         newcomer = effective_newcomer(record, chat.id, user.id)
@@ -825,29 +682,11 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # Simulated counters never modify production counters or history.
             async with pool.acquire() as conn:
                 async with conn.transaction():
-                    sim = await conn.fetchrow('''
-                        INSERT INTO moderation_simulation (chat_id, user_id)
-                        VALUES ($1, $2)
-                        ON CONFLICT (chat_id, user_id) DO NOTHING
-                        RETURNING violations, newcomer_violations, last_violation_at
-                    ''', chat.id, user.id)
-                    if sim is None:
-                        sim = await conn.fetchrow('''SELECT violations, newcomer_violations,
-                            last_violation_at FROM moderation_simulation
-                            WHERE chat_id=$1 AND user_id=$2 FOR UPDATE''', chat.id, user.id)
+                    sim = await simulation.lock(conn, chat.id, user.id)
                     now = datetime.now(timezone.utc)
                     simulated_count = ((sim['newcomer_violations'] if newcomer else
                                         active_regular_violations(sim, now)) + 1)
-                    if newcomer:
-                        await conn.execute('''UPDATE moderation_simulation
-                            SET newcomer_violations=$3, last_violation_at=$4
-                            WHERE chat_id=$1 AND user_id=$2''', chat.id, user.id,
-                            simulated_count, now)
-                    else:
-                        await conn.execute('''UPDATE moderation_simulation
-                            SET violations=$3, last_violation_at=$4
-                            WHERE chat_id=$1 AND user_id=$2''', chat.id, user.id,
-                            simulated_count, now)
+                    await simulation.increment(conn, chat.id, user.id, newcomer, simulated_count, now)
             logger.warning('SIMULATION | user=%s | simulated_violation=%s | newcomer=%s | '
                            'proposed_action=%s | NO deletion, mute, ban or notice',
                            user.id, simulated_count, newcomer,
@@ -864,36 +703,19 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Atomic counters and audit record. Only record confirmed deletions.
         async with pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow('''
-                    SELECT violations, newcomer_violations, joined_at, last_violation_at
-                    FROM group_members WHERE chat_id=$1 AND user_id=$2 FOR UPDATE
-                ''', chat.id, user.id)
+                row = await history.lock_member(conn, chat.id, user.id)
                 locked_newcomer = effective_newcomer(row, chat.id, user.id)
                 now = datetime.now(timezone.utc)
                 violations = ((row['newcomer_violations'] if locked_newcomer else
                                active_regular_violations(row, now)) + 1)
-                if locked_newcomer:
-                    await conn.execute('''UPDATE group_members SET
-                        newcomer_violations=$3, total_violations=total_violations+1,
-                        last_violation_at=$4 WHERE chat_id=$1 AND user_id=$2''',
-                        chat.id, user.id, violations, now)
-                else:
-                    await conn.execute('''UPDATE group_members SET
-                        violations=$3, total_violations=total_violations+1,
-                        last_violation_at=$4 WHERE chat_id=$1 AND user_id=$2''',
-                        chat.id, user.id, violations, now)
+                await history.increment(conn, chat.id, user.id, locked_newcomer, violations, now)
                 action = action_for(violations, locked_newcomer)
                 expires_at = (now + timedelta(hours=MUTE_HOURS)
                               if action == 'delete_and_mute' else None)
                 sanction = action in ('delete_and_ban', 'delete_and_mute')
-                history_id = await conn.fetchval('''INSERT INTO moderation_history
-                    (chat_id, user_id, message_id, message_text, reason,
-                     violation_type, decision_source, action, occurred_at, expires_at, execution_status, ai_confidence)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id''',
-                    chat.id, user.id, message.message_id, body[:constants.HISTORY_TEXT_CHARS], reasons,
-                    'advertising_suspected', source, action, now, expires_at,
-                    'pending' if sanction else None,
-                    ai_result['confidence'] if ai_result is not None else None)
+                history_id = await history.record(
+                    conn, chat.id, user.id, message.message_id, body, reasons, source, action,
+                    now, expires_at, sanction, ai_result['confidence'] if ai_result is not None else None)
         logger.info('Deleted | user=%s | violations=%s | newcomer=%s | action=%s',
                     user.id, violations, locked_newcomer, action)
         status = 'success'
@@ -911,9 +733,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.exception('Failed to enforce %s | user=%s', action, user.id)
             status = 'failed'
         if sanction:
-            async with pool.acquire() as conn:
-                await conn.execute('''UPDATE moderation_history
-                    SET execution_status=$2 WHERE id=$1''', history_id, status)
+            await history.finish(pool, history_id, status)
             if status == 'failed':
                 return  # Do not announce a punishment that failed.
         await send_notice(context, chat.id, user, action)
