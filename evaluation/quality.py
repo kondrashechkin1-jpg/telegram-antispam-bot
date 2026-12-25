@@ -8,8 +8,10 @@ from statistics import mean
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+from config import constants
+
 with patch.dict(os.environ, dict(BOT_TOKEN="", DATABASE_URL="", ALLOWED_CHAT_ID="0",
-                                 OPENAI_MODEL="gpt-6-luna", OPENAI_API_KEY="")):
+                                 OPENAI_MODEL=constants.LUNA_MODEL, OPENAI_API_KEY="")):
     import bot
 
 DATA = Path(__file__).with_name("messages.jsonl")
@@ -39,7 +41,7 @@ def baseline():
         msg = message(r)
         start = time.perf_counter_ns()
         score, obvious, old, reasons = bot.assess(msg, msg.text, {"joined_at": None, "message_count": 2})
-        flagged = old or score >= 5 or obvious
+        flagged = old or score >= constants.SPAM_SCORE_THRESHOLD or obvious
         elapsed = (time.perf_counter_ns() - start) / 1e6
         r.update(expected=action(labels, msg.quote), heuristic="violation" if flagged else "allow",
                  score=score, reasons=reasons, heuristic_ms=elapsed, status="not_run", luna="",

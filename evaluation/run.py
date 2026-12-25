@@ -10,7 +10,6 @@ from email.utils import parsedate_to_datetime
 from contextlib import asynccontextmanager
 import os
 import time
-from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -18,10 +17,11 @@ import asyncpg
 import httpx
 
 import ai_support
+from config import constants, settings
 from evaluation.database import TEST_ENVIRONMENT, connection_settings, verify_database
 from evaluation.quality import LABELS, action, baseline, bot, message, report
 
-MODEL = "gpt-6-luna"
+MODEL = constants.LUNA_MODEL
 LIMIT = 1_000_000  # micro USD across all attempts
 MAX_ATTEMPTS = 100
 
@@ -42,7 +42,7 @@ def retry_delay(header, now):
             delay = parsedate_to_datetime(header).timestamp() - now
         except (TypeError, ValueError, OverflowError, AttributeError):
             delay = 0
-    return max(300, math.ceil(delay)) if math.isfinite(delay) else 300
+    return max(settings.AI_RECHECK_INTERVAL, math.ceil(delay) if math.isfinite(delay) else 0)
 
 
 
@@ -113,11 +113,11 @@ def validate_environment(mode):
 
 
 def config():
-    key = os.getenv("OPENAI_API_KEY", "").strip().strip('"').strip("'")
+    key = settings.api_key()
     rates = ai_support.rates(MODEL)
     if not key or not rates or os.getenv("EVAL_ENV") != "test":
         raise SystemExit("Нужны тестовая среда, API-ключ, тестовая БД и обе ставки Luna.")
-    cached = Decimal(os.getenv("OPENAI_LUNA_CACHED_USD_PER_MILLION", str(rates[0])))
+    cached = settings.cached_luna_rate(rates[0])
     if not cached.is_finite() or not 0 <= cached <= rates[0]:
         raise SystemExit("Проверьте тариф кеша.")
     return key, (*rates, cached)
@@ -182,7 +182,7 @@ async def restore(conn, rows, env_id, prices, mode):
         if row["status"] == "http_429":
             # Old records lack the response headers. Use the original save time.
             row["cooldown_until"] = row.get("cooldown_until") or (
-                record["saved_epoch"] + 300)
+                record["saved_epoch"] + settings.AI_RECHECK_INTERVAL)
     if mode == "run" and not saved:
         await conn.execute("""UPDATE public.luna_stage2_guard SET run_spec=$1::jsonb
             WHERE singleton AND run_spec IS NULL""", spec)

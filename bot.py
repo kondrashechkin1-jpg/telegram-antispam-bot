@@ -13,6 +13,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ai_support
+from config import constants, settings
+from config.constants import (
+    AI_MAX_BODY_CHARS, DIAG_BUILD, HISTORY_RETENTION_DAYS, MUTE_HOURS,
+    NEWCOMER_HOURS, NOTICE_TTL_SECONDS, VIOLATION_RESET_DAYS,
+)
+from config.settings import AI_MAX_REQUESTS_DAY, AI_MAX_REQUESTS_MONTH, AI_MONTHLY_RESERVED_USD_LIMIT
 import asyncpg
 import httpx
 from telegram import ChatPermissions, Update, __version__ as PTB_VERSION
@@ -25,35 +31,22 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.environ['BOT_TOKEN']
-DATABASE_URL = os.environ['DATABASE_URL']
-ALLOWED_CHAT_ID = int(os.environ['ALLOWED_CHAT_ID'])
-DRY_RUN = os.getenv('DRY_RUN', 'true').strip().lower() != 'false'
-TEST_ADMINS = os.getenv('TEST_ADMINS', 'false').strip().lower() == 'true'
-# Test-only override, scoped to one user AND the dedicated test chat.
-TEST_FORCE_REGULAR = os.getenv('TEST_FORCE_REGULAR', 'false').strip().lower() == 'true'
-TEST_FORCE_REGULAR_USER_ID = int(os.getenv('TEST_FORCE_REGULAR_USER_ID', '0'))
-TEST_FORCE_REGULAR_CHAT_ID = int(os.getenv('TEST_FORCE_REGULAR_CHAT_ID', '0'))
-NOTICE_TTL_SECONDS = 60
-NEWCOMER_HOURS = 24
-MUTE_HOURS = 24
-VIOLATION_RESET_DAYS = 14
-HISTORY_RETENTION_DAYS = 30
+# Keep bot.* as the live compatibility interface for evaluation and test overrides.
+_initial = settings.load_settings()
+BOT_TOKEN = _initial.BOT_TOKEN
+DATABASE_URL = _initial.DATABASE_URL
+ALLOWED_CHAT_ID = _initial.ALLOWED_CHAT_ID
+DRY_RUN = _initial.DRY_RUN
+TEST_ADMINS = _initial.TEST_ADMINS
+TEST_FORCE_REGULAR = _initial.TEST_FORCE_REGULAR
+TEST_FORCE_REGULAR_USER_ID = _initial.TEST_FORCE_REGULAR_USER_ID
+TEST_FORCE_REGULAR_CHAT_ID = _initial.TEST_FORCE_REGULAR_CHAT_ID
+AI_SHADOW_ENABLED = _initial.AI_SHADOW_ENABLED
+AI_MODERATION_ENABLED = _initial.AI_MODERATION_ENABLED
+OPENAI_API_KEY = _initial.OPENAI_API_KEY
+AI_MODEL = _initial.AI_MODEL
+del _initial
 
-# AI moderation is enabled explicitly; DRY_RUN still prevents all actions.
-AI_SHADOW_ENABLED = os.getenv('AI_SHADOW_ENABLED', 'false').lower() == 'true'
-AI_MODERATION_ENABLED = os.getenv('AI_MODERATION_ENABLED', 'false').lower() == 'true'
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '').strip().strip('\"').strip("'")
-AI_MODEL = ai_support.selected_model()
-# Strict request-count safeguard plus conservative per-request cost reservation.
-# Not a provider-side financial guarantee; also keep auto-recharge disabled.
-AI_MAX_REQUESTS_MONTH = 900
-AI_MAX_REQUESTS_DAY = 100
-AI_MONTHLY_RESERVED_USD_LIMIT = 4.50
-AI_MAX_BODY_CHARS = 1600
-
-# Diagnostics only. No extra getUpdates calls and no message text/token logging.
-DIAG_BUILD = 'intent-guard-2026-10-25-07'
 DIAG_INSTANCE = uuid.uuid4().hex[:8]
 DIAG_STARTED = time.monotonic()
 DIAG_STATE = {'poll_ok': 0, 'poll_errors': 0, 'received': 0, 'conflicts': 0}
@@ -120,7 +113,7 @@ async def diagnostic_error(update, context):
 
 async def diagnostic_heartbeat(app):
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(constants.HEARTBEAT_SECONDS)
         logger.info('DIAG_ALIVE | instance=%s | uptime_s=%s | poll_ok=%s | poll_errors=%s | '
                     'received=%s | conflicts=%s | queued=%s', DIAG_INSTANCE,
                     int(time.monotonic() - DIAG_STARTED), DIAG_STATE['poll_ok'],
@@ -170,17 +163,17 @@ def build_message_context(message, body):
     def safe_text(obj, limit):
         return (getattr(obj, 'text', None) or getattr(obj, 'caption', None) or '')[:limit] if obj else ''
 
-    local_quote = safe_text(quote, 600)
-    remote_quote = safe_text(external_quote, 600)
+    local_quote = safe_text(quote, constants.AI_QUOTE_CHARS)
+    remote_quote = safe_text(external_quote, constants.AI_QUOTE_CHARS)
     # Some Telegram API versions expose an external reply quote only as a top-level quote.
     displayed_quote = local_quote or remote_quote
-    reply_preview = safe_text(reply, 400)
-    external_preview = safe_text(external, 400)
+    reply_preview = safe_text(reply, constants.AI_PREVIEW_CHARS)
+    external_preview = safe_text(external, constants.AI_PREVIEW_CHARS)
     forward_origin = getattr(message, 'forward_origin', None)
     forward_type = type(forward_origin).__name__ if forward_origin else 'none'
     return {
         'message': body[:AI_MAX_BODY_CHARS],
-        'links': extract_links(message, body)[:8],
+        'links': extract_links(message, body)[:constants.AI_MAX_LINKS],
         'visible_quote': displayed_quote,
         'reply_preview': reply_preview,
         'external_reply_preview': external_preview,
@@ -238,11 +231,11 @@ def build_ai_request(context_data):
     }
     request = {
         'model': AI_MODEL, 'instructions': instructions, 'input': payload,
-        'max_output_tokens': 1200,
+        'max_output_tokens': constants.AI_MAX_OUTPUT_TOKENS,
         'text': {'format': {'type': 'json_schema', 'name': 'spam_verdict',
                             'strict': True, 'schema': response_schema}},
     }
-    if AI_MODEL == 'gpt-5-nano':
+    if AI_MODEL == constants.NANO_MODEL:
         request['reasoning'] = {'effort': 'minimal'}
     return request
 
@@ -263,7 +256,7 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
         reserve = ai_support.reserve_micro(prices, request)
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute('SELECT pg_advisory_xact_lock($1)', 81827142)
+                await conn.execute('SELECT pg_advisory_xact_lock($1)', constants.AI_BUDGET_LOCK_ID)
                 monthly = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
                     WHERE month=$1''', month)
                 daily = await conn.fetchval('''SELECT COUNT(*) FROM ai_request_budget
@@ -271,7 +264,7 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
                 reserved = await conn.fetchval('''SELECT COALESCE(SUM(reserved_micro), 0)
                     FROM ai_request_budget WHERE month=$1''', month)
                 if (monthly >= AI_MAX_REQUESTS_MONTH or daily >= AI_MAX_REQUESTS_DAY
-                    or reserved + reserve > round(AI_MONTHLY_RESERVED_USD_LIMIT * 1_000_000)):
+                    or reserved + reserve > round(AI_MONTHLY_RESERVED_USD_LIMIT * constants.MICRO_USD_PER_USD)):
                     logger.warning('AI_BUDGET_STOP | month=%s | day=%s | month_calls=%s | day_calls=%s',
                                    month, day, monthly, daily)
                     return
@@ -281,7 +274,7 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
                 if inserted is None:
                     logger.info('AI_DUPLICATE_SKIP | update=%s | NO_ACTION', update_id)
                     return
-        async with (client_factory or httpx.AsyncClient)(timeout=20.0) as client:
+        async with (client_factory or httpx.AsyncClient)(timeout=settings.AI_REQUEST_TIMEOUT) as client:
             response = await client.post('https://api.openai.com/v1/responses',
                 headers={'Authorization': 'Bearer ' + OPENAI_API_KEY}, json=request)
             response.raise_for_status()
@@ -362,7 +355,7 @@ async def ai_shadow_check(message, body, update_id, app, *, client_factory=None)
         logger.warning('AI_SHADOW_HTTP_ERROR | update=%s | status=%s | api_type=%s | api_code=%s | api_param=%s | NO_ACTION',
                        update_id, status, error_type, error_code, error_param)
         if status in (400, 401, 403, 404, 429):
-            app.bot_data.update(ai_visible=False, ai_check_after=time.monotonic() + 300)
+            app.bot_data.update(ai_visible=False, ai_check_after=time.monotonic() + settings.AI_RECHECK_INTERVAL)
         await ai_support.alert(app, AI_MODEL, f'HTTP {status}')
     except Exception as exc:
         await ai_support.alert(app, AI_MODEL, type(exc).__name__)
@@ -387,7 +380,7 @@ async def cleanup_history_loop(app):
             raise
         except Exception:
             logger.exception('History cleanup failed')
-        await asyncio.sleep(24 * 60 * 60)
+        await asyncio.sleep(constants.CLEANUP_INTERVAL_SECONDS)
 
 
 async def migrate_schema(conn):
@@ -489,7 +482,9 @@ async def migrate_schema(conn):
 
 async def init_db(app):
     logger.info('DIAG_STAGE | instance=%s | stage=db_connect', DIAG_INSTANCE)
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+    pool = await asyncpg.create_pool(
+        DATABASE_URL, min_size=constants.DB_POOL_MIN_SIZE, max_size=constants.DB_POOL_MAX_SIZE
+    )
     app.bot_data['db'] = pool
     try:
         async with pool.acquire() as conn:
@@ -586,7 +581,7 @@ def assess(message, body, record):
     score = (4 if old else 0) + (2 if has_link else 0) + (2 if tg_link else 0)
     score += (3 if cta else 0) + (2 if profile_cta else 0) + (2 if sales else 0) + (2 if dm else 0)
     joined_at = record['joined_at']
-    if joined_at and timedelta(0) <= datetime.now(timezone.utc) - joined_at < timedelta(hours=24):
+    if joined_at and timedelta(0) <= datetime.now(timezone.utc) - joined_at < timedelta(hours=constants.NEWCOMER_HOURS):
         score += 1
     if record['message_count'] == 1 and has_link:
         score += 1
@@ -717,7 +712,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 RETURNING joined_at, message_count, violations, newcomer_violations, last_violation_at, first_violation_newcomer
             ''', chat.id, user.id)
         score, obvious_ad, old, reasons = assess(message, body, record)
-        suspicious = old or score >= 5 or obvious_ad
+        suspicious = old or score >= constants.SPAM_SCORE_THRESHOLD or obvious_ad
         newcomer = effective_newcomer(record, chat.id, user.id)
         message_context = build_message_context(message, body)
         external_unseen = (message_context['has_external_reply']
@@ -799,7 +794,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     logger.warning('AI_QUOTE_INCONSISTENT | update=%s | quoted_spam=False | '
                                    'intentional_promotion=True | treating_as_promoted_quote=True',
                                    update.update_id)
-                reasons = ('ai: ' + ai_result['reason'])[:500]
+                reasons = ('ai: ' + ai_result['reason'])[:constants.HISTORY_REASON_CHARS]
         logger.info('DIAG_DECISION | instance=%s | update=%s | score=%s | suspicious=%s | '
                     'quote_only=%s | source=%s | %s',
                     DIAG_INSTANCE, update.update_id, score, suspicious, quote_only, source, reasons)
@@ -895,7 +890,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     (chat_id, user_id, message_id, message_text, reason,
                      violation_type, decision_source, action, occurred_at, expires_at, execution_status, ai_confidence)
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id''',
-                    chat.id, user.id, message.message_id, body[:1600], reasons,
+                    chat.id, user.id, message.message_id, body[:constants.HISTORY_TEXT_CHARS], reasons,
                     'advertising_suspected', source, action, now, expires_at,
                     'pending' if sanction else None,
                     ai_result['confidence'] if ai_result is not None else None)
@@ -930,8 +925,8 @@ def main():
     logger.info('DIAG_BOOT | build=%s | instance=%s | file=%s | sha256=%s | pid=%s | '
                 'ptb=%s | deployment=%s | commit=%s', DIAG_BUILD, DIAG_INSTANCE,
                 Path(__file__).name, hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12],
-                os.getpid(), PTB_VERSION, os.getenv('RAILWAY_DEPLOYMENT_ID', 'local'),
-                os.getenv('RAILWAY_GIT_COMMIT_SHA', 'unknown')[:12])
+                os.getpid(), PTB_VERSION, settings.deployment_id(),
+                settings.commit_sha()[:12])
     app = (ApplicationBuilder().token(BOT_TOKEN)
            .get_updates_request(DiagnosticRequest(connection_pool_size=1))
            .post_init(init_db).post_shutdown(close_db).build())

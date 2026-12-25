@@ -1,32 +1,67 @@
 # Telegram Antispam Bot
 
-A minimal Telegram group antispam bot with safe dry-run mode.
+## Конфигурация и запуск
 
-## Railway configuration
+Команда из корня проекта — `python bot.py`. Установите зависимости из
+`requirements.txt`. Переменные задаются окружением процесса или Railway.
+[.env.example](.env.example) документирует типы, значения по умолчанию и
+обязательность. Автоматической загрузки .env нет. Шаблон безопасен для
+ознакомления, но **не заменяйте им текущие настройки Арбузова или Junior**.
+Для запуска нужны BOT_TOKEN, DATABASE_URL и целочисленный ALLOWED_CHAT_ID.
 
-Deploy this GitHub repository as a Railway service. Set:
+| Где | Что читается | Когда и кем используется |
+|---|---|---|
+| config/settings.py → bot.py | BOT_TOKEN, DATABASE_URL, ALLOWED_CHAT_ID | При импорте bot. Построение приложения, PostgreSQL, фильтр чата |
+| config/settings.py → bot.py | DRY_RUN, TEST_ADMINS, TEST_FORCE_REGULAR и два тестовых ID | При импорте bot. Симуляция и проверка статуса |
+| config/settings.py → bot.py | AI_SHADOW_ENABLED, AI_MODERATION_ENABLED, OPENAI_MODEL, OPENAI_API_KEY | При импорте bot. Выбор способа анализа и запроса |
+| config/settings.py → ai_support.py | Тарифы, OPENAI_OWNER_CHAT_ID | При проверке ставок и отправке уведомления |
+| config/settings.py → bot.main | RAILWAY_DEPLOYMENT_ID, RAILWAY_GIT_COMMIT_SHA | Во время запуска для диагностики |
+| config/constants.py | Периоды модерации, порог, интервалы, параметры контекста и пула, ID блокировки | Фиксированные значения без новых переменных окружения |
+| config/settings.py | Лимиты расходов и запросов, таймауты, интервалы проверки модели | Фиксированные параметры клиента и резервирования |
+| evaluation | Собственные EVAL_* и проверки Railway | Только в сервисе оценки, см. [инструкцию](evaluation/README.md) |
 
-- `BOT_TOKEN`: Telegram token from BotFather (keep secret).
-- `DRY_RUN`: `true` initially. Set to `false` only after verifying logs.
-- `ALLOWED_CHAT_ID`: ID of the test group. Initially set `0` to discover the ID in logs; with `0` the bot never moderates anything.
+Импорт config сам по себе не читает секреты. bot вызывает load_settings()
+один раз при импорте и сохраняет привычные атрибуты модуля. Тесты могут
+подменять их. Оценка подставляет временное окружение до импорта bot, затем
+задаёт модель, ключ и флаг shadow внутри своего процесса. DIAG_INSTANCE,
+DIAG_STARTED и изменяемый DIAG_STATE остаются в bot.py.
 
-Start command: `python bot.py`
+Отсутствующая обязательная переменная вызывает KeyError. Числа разбираются
+через int, в том числе при выключенном тестовом режиме. Пустые или неверные
+числа вызывают ValueError. Пробелы вокруг флагов ИИ значимы. DRY_RUN=false
+разрешает реальные действия. Настройки Telegram и PostgreSQL обоих сервисов
+должны быть раздельными.
 
-Send a message to the test group and check Railway logs for `Incoming chat ID`. Set `ALLOWED_CHAT_ID` to that number and redeploy. The bot skips administrators; test with a non-admin account. Give the bot permission to delete messages before disabling dry-run.
+### Обновление Junior и откат
 
-The starter filter matches a few obvious Russian spam phrases. It does not identify every spam message and may occasionally flag legitimate text. Inspect logs before enabling deletion.
+1. Сохраните текущую версию Junior и настройки в Railway, не копируя секреты
+   в репозиторий. Убедитесь, что Junior использует отдельные токен, БД и чат,
+   а автоматический деплой отключён. Не меняйте параметры основного бота.
+2. После разрешения владельца выберите проверенный SHA тестовой ветки,
+   корень репозитория с каталогом config, команду `python bot.py` и одну
+   реплику. Не применяйте evaluation/railway.toml к Telegram-сервису.
+   Для первого изолированного запуска Junior используйте DRY_RUN=true и
+   оба флага ИИ false. В симуляции при старте сбрасываются счётчики
+   moderation_simulation выбранного чата.
+3. Остановите предыдущее подключение к polling до запуска нового. Проверьте
+   DIAG_BOOT, AI_CONFIG, DIAG_READY, DIAG_ALIVE, отсутствие DIAG_CONFLICT
+   и ожидаемые решения симуляции. Возвращайте исходные флаги Junior только
+   при отдельном разрешении на расходы и реальные действия.
+4. При регрессии остановите новую реплику и верните сохранённый деплой
+   Junior с его прежними переменными. Повторите проверку журналов.
+   Этап 2.1 не требует изменения схемы или отката БД.
 
-## Подготовка смены модели OpenAI
+## Настройки OpenAI
 
 Боту требуется PostgreSQL через `DATABASE_URL`. При запуске он добавляет в
 `ai_request_budget` поля `model`, `reserved_micro` и `estimated_micro`.
-Ниже описана конфигурация для будущего запуска. Пока оба режима ИИ выключены,
+Пока оба режима ИИ выключены,
 запросов к OpenAI нет. Даже при `DRY_RUN=true` включение `AI_SHADOW_ENABLED`
 или `AI_MODERATION_ENABLED` с ключом может вызвать платные запросы.
 
 | Переменная | Назначение |
 |---|---|
-| OPENAI_MODEL | По умолчанию gpt-5-nano. Второй вариант gpt-6-luna пока экспериментальный. |
+| OPENAI_MODEL | Без переменной или при пустом значении gpt-5-nano. Для Luna сохраните gpt-6-luna. |
 | OPENAI_API_KEY | Ключ проекта с доступом к Models и Responses |
 | OPENAI_OWNER_CHAT_ID | Положительный ID личного чата владельца, который уже начал диалог с ботом |
 | OPENAI_LUNA_INPUT_USD_PER_MILLION | Подтверждённая стоимость миллиона входных токенов в USD |
@@ -34,8 +69,7 @@ The starter filter matches a few obvious Russian spam phrases. It does not ident
 | OPENAI_NANO_INPUT_USD_PER_MILLION | Изменяемая оценка для nano, по умолчанию 0.05 |
 | OPENAI_NANO_OUTPUT_USD_PER_MILLION | Изменяемая оценка для nano, по умолчанию 0.40 |
 
-**Статус проверки.** Доступ к официальному справочнику и тарифам из среды
-разработки был заблокирован. Перед переключением проверьте [модели](https://developers.openai.com/api/docs/models)
+Перед переключением проверьте [модели](https://developers.openai.com/api/docs/models)
 и [тарифы](https://openai.com/api/pricing/). Для Luna нет встроенных цен.
 Без двух положительных тарифов генерация Luna заблокирована. Цены из тестов
 синтетические. Смена модели не переносит тарифы между моделями.
@@ -81,3 +115,8 @@ text.format типа json_schema требует отдельного подтв�
 python -m pip install -r requirements-test.txt
 python -m pytest -q -W error
 ```
+
+Для воспроизводимого сравнения с 363c5ee при наличии коммита в локальной
+истории используйте `python tests/check_config_equivalence.py`. Проверка
+использует временную копию исходников и синтетические настройки, без
+подключения к Telegram, OpenAI или PostgreSQL.

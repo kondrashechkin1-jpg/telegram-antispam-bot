@@ -1,36 +1,17 @@
 """Model discovery and conservative budgeting. Money is stored in micro-USD."""
 import asyncio
 import json
-import os
 import time
 import logging
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import ROUND_CEILING
 
 import httpx
 
+from config import constants, settings
+# Public compatibility imports used by bot, evaluation and tests.
+from config.settings import rates, selected_model
+
 logger = logging.getLogger(__name__)
-
-
-def selected_model():
-    return os.getenv("OPENAI_MODEL", "").strip() or "gpt-5-nano"
-
-
-def rates(model):
-    # Never apply the nano estimate to another model.
-    if model == "gpt-5-nano":
-        prefix, defaults = "OPENAI_NANO_", ("0.05", "0.40")
-    elif model == "gpt-6-luna":
-        prefix, defaults = "OPENAI_LUNA_", ("", "")
-    else:
-        return None
-    try:
-        values = tuple(Decimal(os.getenv(prefix + side + "_USD_PER_MILLION", default))
-                       for side, default in zip(("INPUT", "OUTPUT"), defaults))
-        if all(v.is_finite() and 0 < v <= 100000 for v in values):
-            return values
-    except InvalidOperation:
-        pass
-    return None
 
 
 def cost_micro(prices, inputs, outputs):
@@ -39,17 +20,17 @@ def cost_micro(prices, inputs, outputs):
 
 def reserve_micro(prices, request):
     # UTF-8 byte count plus framing margin, not a provider-side billing guarantee.
-    size = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + 512
-    return max(5000, cost_micro(prices, size, request["max_output_tokens"]))
+    size = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + constants.AI_RESERVE_FRAMING_BYTES
+    return max(settings.AI_MIN_RESERVE_MICRO, cost_micro(prices, size, request["max_output_tokens"]))
 
 
 async def alert(app, model, reason):
     now = time.monotonic()
     if now < app.bot_data.get("ai_alert_after", 0):
         return
-    app.bot_data["ai_alert_after"] = now + 900
+    app.bot_data["ai_alert_after"] = now + settings.AI_ALERT_INTERVAL
     logger.warning("AI_UNAVAILABLE model=%s reason=%s", model, reason)
-    owner = os.getenv("OPENAI_OWNER_CHAT_ID", "").strip()
+    owner = settings.owner_chat_id()
     if not owner.isascii() or len(owner) > 19 or not owner.isdigit() or not 0 < int(owner) < 2**63:
         logger.warning("OPENAI_OWNER_CHAT_ID missing or invalid")
         return
@@ -65,7 +46,7 @@ async def available(app, model, key):
     if not key:
         await alert(app, model, "нет ключа API")
         return False
-    if model not in ("gpt-5-nano", "gpt-6-luna"):
+    if model not in (constants.NANO_MODEL, constants.LUNA_MODEL):
         await alert(app, "unknown", "неподдерживаемое имя модели")
         return False
     lock = app.bot_data.setdefault("ai_probe_lock", asyncio.Lock())
@@ -78,9 +59,9 @@ async def _probe(app, model, key):
         if time.monotonic() < app.bot_data.get("ai_check_after", 0):
             return app.bot_data.get("ai_visible", False)
     app.bot_data.update(ai_checked_model=model, ai_visible=False,
-                        ai_check_after=time.monotonic() + 300)
+                        ai_check_after=time.monotonic() + settings.AI_RECHECK_INTERVAL)
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=settings.AI_PROBE_TIMEOUT) as client:
             response = await client.get("https://api.openai.com/v1/models/" + model,
                                         headers={"Authorization": "Bearer " + key})
             response.raise_for_status()
@@ -94,5 +75,5 @@ async def _probe(app, model, key):
     if not rates(model):
         await alert(app, model, "не заданы корректные тарифы")
         return False
-    app.bot_data.update(ai_visible=True, ai_check_after=time.monotonic() + 3600)
+    app.bot_data.update(ai_visible=True, ai_check_after=time.monotonic() + settings.AI_PROBE_TTL)
     return True
