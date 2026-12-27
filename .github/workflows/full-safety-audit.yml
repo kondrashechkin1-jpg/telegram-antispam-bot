@@ -31,7 +31,7 @@ jobs:
           tools.mkdir(parents=True, exist_ok=True)
           for executable in ('initdb', 'pg_ctl'):
               wrapper = tools / executable
-              wrapper.write_text('#!/bin/sh\\nexec '+str(roots[-1] / executable)+' "$@"\\n')
+              wrapper.write_text('#!/bin/sh\nexec '+str(roots[-1] / executable)+' "$@"\n')
               wrapper.chmod(0o755)
           print('PostgreSQL test binary prepared from', roots[-1])
           PY
