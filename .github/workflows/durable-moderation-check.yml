@@ -1,0 +1,51 @@
+name: Durable moderation release checks
+on:
+  push:
+    branches:
+      - test/durable-moderation-review-2026-12-27
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-test.txt
+      - name: Prepare PostgreSQL binaries for the existing test script
+        run: |
+          if ! find /usr/lib/postgresql -path '*/bin/initdb' -print -quit 2>/dev/null | grep -q .; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql
+          fi
+          python - <<'PY'
+          import pathlib, sysconfig
+          roots = sorted((pathlib.Path('/usr/lib/postgresql')).glob('*/bin'), key=lambda p: int(p.parent.name))
+          roots = [p for p in roots if (p / 'initdb').exists() and (p / 'pg_ctl').exists()]
+          assert roots, 'PostgreSQL server binary not found'
+          tools = pathlib.Path(sysconfig.get_path('purelib')) / 'pgserver' / 'pginstall' / 'bin'
+          tools.mkdir(parents=True, exist_ok=True)
+          for executable in ('initdb', 'pg_ctl'):
+              wrapper = tools / executable
+              wrapper.write_text('#!/bin/sh\nexec '+str(roots[-1] / executable)+' "$@"\n')
+              wrapper.chmod(0o755)
+          print('PostgreSQL test binary prepared from', roots[-1])
+          PY
+      - name: Check Python syntax
+        run: python -m compileall -q bot.py ai config database handlers moderation services evaluation tests
+      - name: Run all pytest checks with warnings elevated
+        run: python -m pytest -q -W error
+      - name: Compare config to baseline
+        run: python tests/check_config_equivalence.py
+      - name: Compare handler traces to baseline
+        run: python tests/check_behavior.py
+      - name: Replay evaluation offline
+        run: python -m evaluation.run offline --out "$(mktemp -d)"
+      - name: Validate updated fallback policy
+        run: PYTHONPATH=. python tests/check_fallback.py
+      - name: Validate PostgreSQL migrations and concurrency
+        run: PYTHONPATH=. python tests/check_postgres.py
