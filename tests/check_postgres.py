@@ -1,5 +1,6 @@
 """Standalone release check. Starts an isolated socket-only database, never uses a supplied DSN."""
 import ast
+import json
 import asyncio
 import os
 import subprocess
@@ -83,7 +84,16 @@ async def verify_restart(path, pool):
         await pool.execute("UPDATE moderation_jobs SET due=0,created=created-30 WHERE update_id=$1", uid)
         await asyncio.gather(recover(bot._runtime(), app), recover(bot._runtime(), app))
         assert await pool.fetchval(sql, uid) == final
-        assert await pool.fetchval("SELECT payload FROM moderation_jobs WHERE update_id=$1", uid) == "{}"
+        payload = json.loads(await pool.fetchval(
+            "SELECT payload FROM moderation_jobs WHERE update_id=$1", uid))
+        if final == "done":
+            assert payload == {}
+        else:
+            assert payload["previous_stage"] == "sanctioning"
+            assert payload["message"] == uid and payload["user"] == 77
+            assert payload["history_id"] > 0
+            assert payload["planned"] == "delete_and_ban"
+            assert "Быстрые деньги" not in json.dumps(payload, ensure_ascii=False)
     assert await pool.fetchval("SELECT count(*) FROM moderation_history WHERE user_id=77") == 2
     assert await pool.fetchval("SELECT execution_status FROM moderation_history WHERE message_id=302") == "unknown"
     assert tuple(await pool.fetchrow("SELECT message_count,total_violations FROM group_members WHERE user_id=77")) == (2, 2)
