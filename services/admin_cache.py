@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from services.owner import incident
 from telegram.constants import ChatMemberStatus
 
 logger = logging.getLogger(__name__)
@@ -15,15 +16,19 @@ ADMIN_STATUSES = {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
 
 async def refresh(app, chat_id):
     """Keep a known-good snapshot if a scheduled refresh fails."""
+    version = app.bot_data.get('admin_version', 0)
     try:
         members = await app.bot.get_chat_administrators(chat_id)
     except Exception as exc:
-        logger.warning("ADMIN_CACHE_REFRESH_FAILED | chat=%s | error=%s",
-                       chat_id, type(exc).__name__)
+        logger.warning("ADMIN_CACHE_REFRESH_FAILED error=%s", type(exc).__name__)
+        app.bot_data["admin_stale"] = True
+        await incident(app, "telegram")
         return False
+    if version != app.bot_data.get("admin_version", 0):
+        return False  # A promotion arrived during the read. Keep the newer event.
     app.bot_data[ADMIN_IDS_KEY] = {member.user.id for member in members}
-    logger.info("ADMIN_CACHE_READY | chat=%s | count=%s",
-                chat_id, len(app.bot_data[ADMIN_IDS_KEY]))
+    app.bot_data["admin_stale"] = False
+    logger.info("ADMIN_CACHE_READY count=%s", len(app.bot_data[ADMIN_IDS_KEY]))
     return True
 
 
@@ -47,7 +52,9 @@ def track_member_change(chat_id, update, context):
     change = update.chat_member
     if not change or change.chat.id != chat_id:
         return
-    ids = context.application.bot_data.get(ADMIN_IDS_KEY)
+    data = context.application.bot_data
+    data["admin_version"] = data.get("admin_version", 0) + 1
+    ids = data.get(ADMIN_IDS_KEY)
     if ids is None:
         return
     user_id = change.new_chat_member.user.id
@@ -60,8 +67,11 @@ def track_member_change(chat_id, update, context):
 async def is_admin(update, context):
     ids = context.application.bot_data.get(ADMIN_IDS_KEY)
     if ids is not None:
-        return update.effective_user.id in ids
-    # Only when the initial snapshot could not be loaded. Never guess admin rights.
+        if update.effective_user.id in ids:
+            return True
+        if not context.application.bot_data.get("admin_stale"):
+            return False
+    # No snapshot or a failed refresh. Never guess privileges.
     logger.warning("ADMIN_CACHE_UNAVAILABLE | fallback=get_chat_member")
     member = await context.bot.get_chat_member(
         update.effective_chat.id, update.effective_user.id)

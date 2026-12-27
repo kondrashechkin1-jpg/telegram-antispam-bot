@@ -1,6 +1,6 @@
 from datetime import timedelta, timezone
 
-from config.constants import NEWCOMER_HOURS, VIOLATION_RESET_DAYS
+from config.constants import AI_MUTE_MIN, AI_BAN_MIN, NEWCOMER_HOURS, VIOLATION_RESET_DAYS
 
 
 def force_regular_for(cfg, chat_id, user_id):
@@ -38,3 +38,12 @@ def action_for(violations, newcomer):
     if violations == 2:
         return 'delete_and_warn_regular'
     return 'delete_and_mute'
+
+
+def confirmed_action(count, newcomer, decision):
+    """Use the locked counter for escalation, including the simulation path."""
+    action = action_for(count, newcomer)
+    minimum = {"delete_and_ban": AI_BAN_MIN, "delete_and_mute": AI_MUTE_MIN}.get(action)
+    if minimum and decision.source == "ai" and decision.confidence < minimum:
+        return "delete_only_uncertain"
+    return action

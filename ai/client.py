@@ -1,5 +1,4 @@
 import logging
-import re
 import time
 from datetime import timezone
 
@@ -9,7 +8,7 @@ from config import settings
 from config.settings import rates
 from database import budget
 from moderation.context import build_message_context
-from services.owner import alert
+from services.owner import alert, incident
 
 from .availability import available
 from .budget import cost_micro, reserve_micro, reserve_request
@@ -33,7 +32,10 @@ async def ai_shadow_check(cfg, message, body, update_id, app, *, client_factory=
         response_schema = request['text']['format']['schema']
         prices = rates(cfg.AI_MODEL)
         reserve = reserve_micro(prices, request)
-        if not await reserve_request(cfg, pool, month, day, update_id, reserve):
+        reserved = await reserve_request(cfg, pool, month, day, update_id, reserve)
+        if reserved is False:
+            await incident(app, "budget")
+        if not reserved:
             return
         async with (client_factory or httpx.AsyncClient)(timeout=settings.AI_REQUEST_TIMEOUT) as client:
             response = await client.post('https://api.openai.com/v1/responses',
@@ -47,33 +49,35 @@ async def ai_shadow_check(cfg, message, body, update_id, app, *, client_factory=
         if all(type(n) is int and n >= 0 for n in (inputs, outputs)):
             estimate = cost_micro(prices, inputs, outputs)
             await budget.estimate_cost(pool, update_id, estimate)
-        return await validate(app, cfg.AI_MODEL, update_id, data, output, usage, response_schema, context_data)
+        result = await validate(app, cfg.AI_MODEL, update_id, data, output, usage, response_schema, context_data)
+        if result is None:
+            pause(app, 60)
+        return result
     except httpx.HTTPStatusError as exc:
         # Log only safe structured fields, never response text, headers, or secrets.
         status = exc.response.status_code
-        error_type = 'unknown'
-        error_code = 'unknown'
-        error_param = 'unknown'
+        code = "unknown"
         try:
-            api_error = exc.response.json().get('error', {})
-            if isinstance(api_error, dict):
-                for field, value in [('type', api_error.get('type')), ('code', api_error.get('code')), ('param', api_error.get('param'))]:
-                    if isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_\-]{1,64}', value):
-                        if field == 'type':
-                            error_type = value
-                        elif field == 'code':
-                            error_code = value
-                        else:
-                            error_param = value
-        except (ValueError, AttributeError, TypeError):
+            value = exc.response.json()["error"]["code"]
+            if value in ("model_not_found", "rate_limit_exceeded", "insufficient_quota",
+                         "unsupported_parameter", "invalid_api_key"):
+                code = value
+        except (ValueError, KeyError, TypeError):
             pass
-        logger.warning('AI_SHADOW_HTTP_ERROR | update=%s | status=%s | api_type=%s | api_code=%s | api_param=%s | NO_ACTION',
-                       update_id, status, error_type, error_code, error_param)
-        if status in (400, 401, 403, 404, 429):
-            app.bot_data.update(ai_visible=False, ai_check_after=time.monotonic() + settings.AI_RECHECK_INTERVAL)
+        logger.warning("AI_SHADOW_HTTP_ERROR update=%s status=%s api_code=%s", update_id, status, code)
+        delay = settings.AI_RECHECK_INTERVAL if status < 500 else 60
+        retry = exc.response.headers.get("retry-after", "")
+        if retry.isascii() and retry.isdigit() and len(retry) <= 9:
+            delay = max(delay, int(retry))
+        pause(app, delay)
         await alert(app, cfg.AI_MODEL, f'HTTP {status}')
     except Exception as exc:
+        pause(app, 60)
         await alert(app, cfg.AI_MODEL, type(exc).__name__)
         # Never log headers, tokens, request body, or response body.
         logger.warning('AI_SHADOW_ERROR | update=%s | type=%s | NO_ACTION',
                        update_id, type(exc).__name__)
+
+def pause(app, seconds):
+    # A POST may already have been billed. Resume only on a later event.
+    app.bot_data.update(ai_visible=False, ai_check_after=time.monotonic() + seconds)

@@ -20,7 +20,7 @@ from telegram.ext import (
 
 from ai import client, request
 from ai.availability import available
-from config import settings
+from config import constants, settings
 from config.constants import AI_MAX_BODY_CHARS as AI_MAX_BODY_CHARS
 from config.constants import (
     DIAG_BUILD,
@@ -45,7 +45,8 @@ from moderation.context import extract_links as extract_links
 from moderation.policy import action_for as action_for
 from moderation.policy import active_regular_violations as active_regular_violations
 from services import diagnostics
-from services import admin_cache
+from services import admin_cache, inbox
+from services.owner import incident
 from services.diagnostics import (
     DIAG_INSTANCE,
     DiagnosticRequest,
@@ -115,20 +116,23 @@ async def migrate_schema(conn):
 
 async def init_db(app):
     logger.info('DIAG_STAGE | instance=%s | stage=db_connect', DIAG_INSTANCE)
-    await db_pool.connect(app, DATABASE_URL, migrate_schema)
+    try:
+        await db_pool.connect(app, DATABASE_URL, migrate_schema)
+    except Exception:
+        await incident(app, "storage")
+        raise
     logger.info('PostgreSQL connected | DRY_RUN=%s | TEST_ADMINS=%s', DRY_RUN, TEST_ADMINS)
     if AI_MODERATION_ENABLED or AI_SHADOW_ENABLED:
         await available(app, AI_MODEL, OPENAI_API_KEY)
     await admin_cache.start(app, ALLOWED_CHAT_ID)
-    logger.info('DIAG_READY | instance=%s | bot_id=%s | username=%s | chat=%s | '
-                'DRY_RUN=%s | TEST_ADMINS=%s', DIAG_INSTANCE, app.bot.id,
-                app.bot.username, ALLOWED_CHAT_ID, DRY_RUN, TEST_ADMINS)
+    logger.info("DIAG_READY instance=%s dry=%s test_admins=%s", DIAG_INSTANCE, DRY_RUN, TEST_ADMINS)
+    app.bot_data['recovery'] = asyncio.create_task(messages.recovery_loop(_runtime(), app))
     app.bot_data['diag_heartbeat'] = asyncio.create_task(diagnostic_heartbeat(app))
     app.bot_data['history_cleanup'] = asyncio.create_task(cleanup_history_loop(app))
 
 
 async def close_db(app):
-    for task_name in ('diag_heartbeat', 'history_cleanup', admin_cache.REFRESH_TASK_KEY):
+    for task_name in ('recovery', 'diag_heartbeat', 'history_cleanup', admin_cache.REFRESH_TASK_KEY):
         task = app.bot_data.pop(task_name, None)
         if task:
             task.cancel()
@@ -178,9 +182,11 @@ def main():
                 Path(__file__).name, hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12],
                 os.getpid(), PTB_VERSION, settings.deployment_id(),
                 settings.commit_sha()[:12])
-    app = (ApplicationBuilder().token(BOT_TOKEN)
+    queue = inbox.Inbox(_runtime())
+    app = (ApplicationBuilder().token(BOT_TOKEN).update_queue(queue)
            .get_updates_request(DiagnosticRequest(connection_pool_size=1))
            .post_init(init_db).post_shutdown(close_db).build())
+    queue.app = app
     app.add_handler(TypeHandler(Update, trace_update), group=-1)
     app.add_error_handler(diagnostic_error)
     app.add_handler(ChatMemberHandler(joined, ChatMemberHandler.CHAT_MEMBER))
@@ -188,10 +194,9 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
                                    check_message))
     logger.info('AI_CONFIG | shadow=%s | moderation=%s | key_present=%s | model=%s | monthly_request_cap=%s',
-                AI_SHADOW_ENABLED, AI_MODERATION_ENABLED, bool(OPENAI_API_KEY), AI_MODEL, AI_MAX_REQUESTS_MONTH)
-    logger.info('Starting | chat=%s | DRY_RUN=%s | newcomer=%sh | mute=%sh | force_regular=%s | test_user=%s | test_chat=%s',
-                ALLOWED_CHAT_ID, DRY_RUN, NEWCOMER_HOURS, MUTE_HOURS,
-                TEST_FORCE_REGULAR, TEST_FORCE_REGULAR_USER_ID, TEST_FORCE_REGULAR_CHAT_ID)
+                AI_SHADOW_ENABLED, AI_MODERATION_ENABLED, bool(OPENAI_API_KEY),
+                AI_MODEL if AI_MODEL in (constants.LUNA_MODEL, constants.NANO_MODEL) else "unknown", AI_MAX_REQUESTS_MONTH)
+    logger.info("Starting DRY_RUN=%s newcomer=%sh mute=%sh", DRY_RUN, NEWCOMER_HOURS, MUTE_HOURS)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

@@ -54,6 +54,8 @@ class MemoryPool:
         self.db.row_factory = sqlite3.Row
         self.db.create_function("NOW", 0, lambda: Clock.now(timezone.utc).isoformat())
         self.db.create_function("pg_advisory_xact_lock", 1, lambda key: None)
+        from database.migrations import JOB_SCHEMA
+        self.db.execute(JOB_SCHEMA)
         self.db.executescript("""
         CREATE TABLE moderation_updates (chat_id, update_id, PRIMARY KEY(chat_id, update_id));
         CREATE TABLE group_members (

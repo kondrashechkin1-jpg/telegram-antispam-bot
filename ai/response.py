@@ -11,13 +11,8 @@ async def validate(app, model, update_id, data, output, usage, response_schema, 
     if data.get('status', 'completed') != 'completed':
         await alert(app, model, 'незавершённый ответ')
         return
-    logger.info('AI_SHADOW_RESPONSE | update=%s | response_status=%s | output_items=%s | text_chars=%s | output_tokens=%s | NO_ACTION',
-                update_id, data.get('status', 'unknown'), len(data.get('output') or []),
-                len(output), usage.get('output_tokens'))
     if not output.strip():
-        logger.warning('AI_SHADOW_EMPTY | update=%s | response_status=%s | incomplete_reason=%s | NO_ACTION',
-                       update_id, data.get('status', 'unknown'),
-                       (data.get('incomplete_details') or {}).get('reason', 'unknown'))
+        logger.warning("AI_SHADOW_EMPTY update=%s", update_id)
         await alert(app, model, 'ошибка формата ответа')
         return
     cleaned = output.strip()
@@ -42,13 +37,5 @@ async def validate(app, model, update_id, data, output, usage, response_schema, 
         await alert(app, model, 'ошибка формата ответа')
         return
     # The caller decides whether to moderate. No action occurs inside this function.
-    logger.info('AI_QUOTE_SHADOW | update=%s | message_spam=%s | quoted_spam=%s | '
-                'intentional_promotion=%s | visible_quote=%s | external_reply=%s | '
-                'forwarded=%s | confidence=%s | reason=%s | input_tokens=%s | '
-                'output_tokens=%s | NO_ACTION',
-                update_id, result['message_spam'], result['quoted_spam'],
-                result['intentional_promotion'], bool(context_data['visible_quote']),
-                context_data['has_external_reply'], context_data['is_forwarded'],
-                result['confidence'], result['reason'][:140],
-                usage.get('input_tokens'), usage.get('output_tokens'))
+    logger.info("AI_VERDICT update=%s confidence=%.2f", update_id, result["confidence"])
     return result, context_data

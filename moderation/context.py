@@ -19,6 +19,8 @@ def build_message_context(message, body):
     guarantee which portion is visible. We therefore only mark explicit TextQuote
     objects as confirmed visible quoted text.
     """
+    if hasattr(message, 'saved_context'):
+        return message.saved_context
     reply = getattr(message, 'reply_to_message', None)
     external = getattr(message, 'external_reply', None)
     quote = getattr(message, 'quote', None)

@@ -26,7 +26,7 @@ async def reserve_request(cfg, pool, month, day, update_id, reserve):
                 or reserved + reserve > round(cfg.AI_MONTHLY_RESERVED_USD_LIMIT * constants.MICRO_USD_PER_USD)):
                 logger.warning('AI_BUDGET_STOP | month=%s | day=%s | month_calls=%s | day_calls=%s',
                                month, day, monthly, daily)
-                return
+                return False
             inserted = await budget.insert(conn, month, day, update_id, cfg.AI_MODEL, reserve)
             if inserted is None:
                 logger.info('AI_DUPLICATE_SKIP | update=%s | NO_ACTION', update_id)

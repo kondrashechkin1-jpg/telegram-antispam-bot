@@ -1,116 +1,113 @@
+"""Checkpoint intent before Telegram writes. Only explicit refusals are retryable."""
 import logging
-from datetime import timedelta, timezone
+from dataclasses import asdict
 
 from telegram import ChatPermissions
+from telegram.error import BadRequest, Forbidden, RetryAfter
 
-from config.constants import MUTE_HOURS
-from database import history
-from services.diagnostics import DIAG_INSTANCE
-from services.notices import send_notice
-
-from .decision import Decision
-from .policy import action_for, active_regular_violations
+from database import history, jobs
+from services.admin_cache import ADMIN_IDS_KEY
+from services.notices import notice_for, send_notice
+from services.owner import incident
 from .violations import register, simulate
 
 logger = logging.getLogger(__name__)
+IN_FLIGHT = {"deleting", "sanctioning", "notifying"}
 
 
-async def execute(cfg, update, context, body, record, is_admin, decision: Decision):
-    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    pool = context.application.bot_data['db']
-    newcomer, score = decision.newcomer, decision.score
-    obvious_ad, reasons = decision.obvious_ad, decision.reason
-    if decision.planned == "delete_external_reply_unseen":
-        if cfg.DRY_RUN:
-            logger.warning('EXTERNAL_REPLY_SIMULATION | update=%s | user=%s | '
-                           'would_delete=1 | violation=0 | would_notice=1 | NO_ACTION',
-                           update.update_id, user.id)
-            return
-        try:
-            await message.delete()
-            decision.executed = "delete"
-        except Exception as exc:
-            decision.error = type(exc).__name__
-            logger.exception('Failed to delete unseen external reply %s', message.message_id)
-            return
-        logger.info('EXTERNAL_REPLY_DELETED | update=%s | user=%s | violation=0',
-                    update.update_id, user.id)
-        if is_admin:
-            logger.info('Admin test: external reply deletion only, no notice')
-            return
-        await send_notice(context, chat.id, user, 'delete_external_reply_unseen', decision)
-        return
-    if decision.planned == "delete_quote":
-        if cfg.DRY_RUN:
-            logger.warning('AI_QUOTE_SIMULATION | update=%s | user=%s | would_delete=1 | '
-                           'violation=0 | NO_ACTION', update.update_id, user.id)
+async def finish_sanction(job, status, stage):
+    async with job.pool.acquire() as conn, conn.transaction():
+        await history.set_status(conn, job.data['history_id'], status)
+        await job.save(stage, conn)
+
+
+async def review(job, app):
+    logger.warning("REVIEW update=%s stage=%s", job.uid, job.stage)
+    if job.stage in ("sanctioning", "sanction"):
+        await finish_sanction(job, "unknown" if job.stage == "sanctioning" else "failed", "review")
+    else:
+        await job.save("review")
+    await incident(app, "review")
+
+
+async def write(job, app, decision, stage, operation):
+    previous = job.stage
+    await job.save(stage)
+    try:
+        await operation()
+        return True
+    except Exception as exc:
+        decision.error = type(exc).__name__
+        logger.error("TELEGRAM_WRITE update=%s stage=%s error=%s", job.uid, stage, decision.error,
+                     exc_info=(RuntimeError, RuntimeError(decision.error), None))
+        if isinstance(exc, RetryAfter) and job.attempts < 5:
+            seconds = exc.retry_after
+            if hasattr(seconds, "total_seconds"):
+                seconds = seconds.total_seconds()
+            await job.save(previous, delay=max(1, seconds) + 1)
+            await incident(app, "telegram")
+        elif isinstance(exc, (Forbidden, BadRequest, RetryAfter)):
+            if stage == "sanctioning":
+                await finish_sanction(job, "failed", "review")
+            else:
+                await job.save("review")
+            await incident(app, "rights" if not isinstance(exc, RetryAfter) else "telegram")
         else:
-            try:
-                await message.delete()
-                decision.executed = "delete"
-                logger.info('AI_QUOTE_DELETED | update=%s | user=%s | violation=0',
-                            update.update_id, user.id)
-            except Exception as exc:
-                decision.error = type(exc).__name__
-                logger.exception('Failed to delete quote-only message %s', message.message_id)
-        return
+            await review(job, app)
+        return False
+
+
+async def execute(cfg, update, context, is_admin, decision, job):
+    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    app = context.application
     if decision.planned == "allow":
-        logger.info('DIAG_SKIP | instance=%s | update=%s | reason=not_spam',
-                    DIAG_INSTANCE, update.update_id)
-        return
-    next_violations = ((record['newcomer_violations'] if newcomer else
-                        active_regular_violations(record, cfg.datetime.now(timezone.utc))) + 1)
-    proposed_action = action_for(next_violations, newcomer)
-    decision.planned = "delete" if is_admin and not cfg.DRY_RUN else proposed_action
-    logger.warning('Spam candidate | user=%s | msg=%s | score=%s | obvious_ad=%s | %s | '
-                   'next_violation=%s | newcomer=%s | proposed_action=%s | DRY_RUN=%s',
-                   user.id, message.message_id, score, obvious_ad, reasons,
-                   next_violations, newcomer, proposed_action, cfg.DRY_RUN)
+        return await job.save("done")
     if cfg.DRY_RUN:
-        # Simulated counters never modify production counters or history.
-        simulated_count = await simulate(cfg, pool, chat.id, user.id, newcomer)
-        decision.planned = action_for(simulated_count, newcomer)
-        logger.warning('SIMULATION | user=%s | simulated_violation=%s | newcomer=%s | '
-                       'proposed_action=%s | NO deletion, mute, ban or notice',
-                       user.id, simulated_count, newcomer,
-                       decision.planned)
+        if decision.planned == "violation":
+            count = await simulate(cfg, job.pool, chat.id, user.id, decision, job)
+            logger.info("SIMULATION count=%s newcomer=%s planned=%s", count, decision.newcomer, decision.planned)
+        else:
+            await job.save("done")
         return
-    try:
-        await message.delete()
+    # A role change may arrive while GPT or a database lock is pending.
+    if user.id in (app.bot_data.get(ADMIN_IDS_KEY) or ()) and not is_admin:
+        return await review(job, app)
+    if job.stage == "ready":
+        if await jobs.superseded(job):
+            return await review(job, app)
+        if not await write(job, app, decision, "deleting", message.delete):
+            return
         decision.executed = "delete"
-    except Exception as exc:
-        decision.error = type(exc).__name__
-        logger.exception('Could not delete message %s; no penalty recorded', message.message_id)
-        return
-    if is_admin:
-        logger.info('Admin test: deletion only, no penalties or notices')
-        return
-    violations, locked_newcomer, history_id, sanction = await register(
-        cfg, pool, chat.id, user.id, message.message_id, body, decision)
+        job.data["decision"] = asdict(decision)
+        if is_admin or decision.planned == "delete_quote":
+            return await job.save("done")
+        await job.save("notice" if decision.planned == "delete_external_reply_unseen" else "deleted")
+    if job.stage == "deleted":
+        await register(cfg, job.pool, chat.id, user.id, message.message_id,
+                       job.data["body"], decision, job)
     action = decision.planned
-    logger.info('Deleted | user=%s | violations=%s | newcomer=%s | action=%s',
-                user.id, violations, locked_newcomer, action)
-    status = 'success'
-    try:
-        if action == 'delete_and_ban':
-            await context.bot.ban_chat_member(chat.id, user.id, revoke_messages=False)
-        elif action == 'delete_and_mute':
-            await context.bot.restrict_chat_member(
-                chat.id, user.id,
-                permissions=ChatPermissions(can_send_messages=False),
-                until_date=cfg.datetime.now(timezone.utc) + timedelta(hours=MUTE_HOURS),
-                use_independent_chat_permissions=True,
-            )
-    except Exception as exc:
-        decision.error = type(exc).__name__
-        logger.exception('Failed to enforce %s | user=%s', action, user.id)
-        status = 'failed'
-    if status == "success" and sanction:
+    if job.stage == "sanction":
+        if user.id in (app.bot_data.get(ADMIN_IDS_KEY) or ()):
+            return await review(job, app)
+        async def sanction():
+            if action == "delete_and_ban":
+                await context.bot.ban_chat_member(chat.id, user.id, revoke_messages=False)
+            else:
+                await context.bot.restrict_chat_member(
+                    chat.id, user.id, permissions=ChatPermissions(can_send_messages=False),
+                    until_date=cfg.datetime.fromisoformat(job.data["expires"]),
+                    use_independent_chat_permissions=True)
+        if not await write(job, app, decision, "sanctioning", sanction):
+            return
         decision.executed = action
-    if sanction:
-        await history.finish(pool, history_id, status)
-        if status == 'failed':
-            return  # Do not announce a punishment that failed.
-    await send_notice(context, chat.id, user, action, decision)
-    if action.startswith("delete_and_warn") and decision.notice_sent:
-        decision.executed = action
+        job.data["decision"] = asdict(decision)
+        await finish_sanction(job, "success", "notice")
+    if job.stage == "notice":
+        if notice_for(action, ""):
+            sent = await write(job, app, decision, "notifying",
+                               lambda: send_notice(context, chat.id, user, action, decision))
+            if not sent:
+                return
+            if action.startswith("delete_and_warn"):
+                decision.executed = action
+        await job.save("done")

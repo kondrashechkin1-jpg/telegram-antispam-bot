@@ -1,3 +1,4 @@
+import time
 from config import constants
 
 
@@ -33,9 +34,8 @@ async def record(conn, chat_id, user_id, message_id, body, reasons, source, acti
         confidence)
 
 
-async def finish(pool, history_id, status):
-    async with pool.acquire() as conn:
-        await conn.execute('''UPDATE moderation_history
+async def set_status(conn, history_id, status):
+    await conn.execute('''UPDATE moderation_history
                     SET execution_status=$2 WHERE id=$1''', history_id, status)
 
 
@@ -47,4 +47,6 @@ async def cleanup(pool):
         await conn.execute('''DELETE FROM moderation_updates
                     WHERE processed_at < NOW() - ($1 * INTERVAL '1 day')''',
             constants.HISTORY_RETENTION_DAYS)
+        await conn.execute("""DELETE FROM moderation_jobs WHERE stage IN ('done','review')
+            AND created < $1""", time.time() - constants.HISTORY_RETENTION_DAYS * 86400)
     return result

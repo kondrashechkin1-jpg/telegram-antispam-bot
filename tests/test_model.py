@@ -63,7 +63,9 @@ async def test_previous_reservations_count_across_models(luna):
                     "2026-05", "2026-05-01", 1, "gpt-5-nano", 4495000, 10)
     assert await check(luna) is None
     luna.post.assert_not_awaited()
-    luna.tg.send_message.assert_not_awaited()
+    luna.tg.send_message.assert_awaited_once()
+    assert luna.tg.send_message.await_args.args[0] == 12345
+    assert "Лимит" in luna.tg.send_message.await_args.args[1]
 
 
 @pytest.mark.parametrize("status", [200, 401, 403, 404, 429, 503])

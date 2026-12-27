@@ -105,5 +105,19 @@ async def v001_baseline(conn):
             ADD COLUMN IF NOT EXISTS last_violation_at TIMESTAMPTZ''')
 
 
-# Ordered, repeatable versions. No new schema metadata required.
-MIGRATIONS = ((1, v001_baseline),)
+JOB_SCHEMA = """CREATE TABLE IF NOT EXISTS moderation_jobs (
+    chat_id BIGINT NOT NULL, update_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
+    dry BOOLEAN NOT NULL, stage TEXT NOT NULL, payload TEXT NOT NULL,
+    token TEXT NOT NULL, attempts INTEGER NOT NULL, created DOUBLE PRECISION NOT NULL,
+    due DOUBLE PRECISION NOT NULL, PRIMARY KEY(chat_id, update_id))"""
+
+
+async def v002_inbox(conn):
+    await conn.execute(JOB_SCHEMA)
+    await conn.execute("""CREATE INDEX IF NOT EXISTS moderation_due_idx
+        ON moderation_jobs(chat_id,dry,due) WHERE stage NOT IN ('done','review')""")
+    await conn.execute("""CREATE INDEX IF NOT EXISTS moderation_edit_idx
+        ON moderation_jobs(chat_id,message_id,update_id)""")
+
+
+MIGRATIONS = ((1, v001_baseline), (2, v002_inbox))

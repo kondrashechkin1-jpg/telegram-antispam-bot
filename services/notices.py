@@ -35,19 +35,15 @@ async def delete_notice_later(bot, chat_id, message_id):
     try:
         await bot.delete_message(chat_id, message_id)
     except Exception:
-        logger.exception('Could not remove temporary notice %s', message_id)
+        logger.error('Could not remove temporary notice %s', message_id)
 
 
 async def send_notice(context, chat_id, user, action, decision):
     notice = notice_for(action, user_mention(user))
     if not notice:
         return
-    try:
-        sent = await context.bot.send_message(chat_id, notice, parse_mode=ParseMode.HTML)
-        decision.notice_sent = True
-        # Mute notice stays in chat; all other notices disappear after 60 seconds.
-        if action != 'delete_and_mute':
-            context.application.create_task(delete_notice_later(context.bot, chat_id, sent.message_id))
-    except Exception as exc:
-        decision.error = type(exc).__name__
-        logger.exception('Failed to send moderation notice | action=%s', action)
+    sent = await context.bot.send_message(chat_id, notice, parse_mode=ParseMode.HTML)
+    decision.notice_sent = True
+    # Mute notice stays in chat; all other notices disappear after 60 seconds.
+    if action != 'delete_and_mute':
+        context.application.create_task(delete_notice_later(context.bot, chat_id, sent.message_id))

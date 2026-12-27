@@ -151,7 +151,7 @@ def test_entrypoint_redacts_secrets(caplog):
     caplog.set_level(logging.INFO)
     builder = Mock()
     app = builder.return_value
-    for name in ("token", "get_updates_request", "post_init", "post_shutdown"):
+    for name in ("token", "update_queue", "get_updates_request", "post_init", "post_shutdown"):
         getattr(app, name).return_value = app
     with patch("telegram.ext.ApplicationBuilder", builder):
         namespace = runpy.run_path(str(ROOT / "bot.py"), run_name="__main__")

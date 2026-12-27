@@ -49,7 +49,6 @@ class DiagnosticRequest(HTTPXRequest):
 async def trace_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Runs in group -1 before the existing moderation handlers in group 0."""
     DIAG_STATE['received'] += 1
-    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
     kind = next((name for name in (
         'message', 'edited_message', 'channel_post', 'edited_channel_post',
         'chat_member', 'my_chat_member', 'callback_query', 'chat_join_request'
@@ -57,22 +56,21 @@ async def trace_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Match the moderation handler's routing filter without consuming the update.
     routed = bool((filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION)
                    & ~filters.COMMAND).check_update(update))
-    logger.info('DIAG_RX | instance=%s | update=%s | kind=%s | chat=%s | chat_type=%s | '
-                'user=%s | is_bot=%s | msg=%s | moderation_route=%s',
-                DIAG_INSTANCE, update.update_id, kind, getattr(chat, 'id', None),
-                getattr(chat, 'type', None), getattr(user, 'id', None),
-                getattr(user, 'is_bot', None), getattr(message, 'message_id', None), routed)
+    logger.info("DIAG_RX update=%s kind=%s route=%s", update.update_id, kind, routed)
 
 
 async def diagnostic_error(update, context, token):
     error = context.error
+    if getattr(context, "application", None):
+        from services.owner import incident
+        await incident(context.application, "telegram")
     if isinstance(error, Conflict):
         DIAG_STATE['conflicts'] += 1
         logger.error('DIAG_CONFLICT | instance=%s | count=%s | uptime_s=%s | '
                      'getUpdates interrupted by another request', DIAG_INSTANCE,
                      DIAG_STATE['conflicts'], int(time.monotonic() - DIAG_STARTED))
     else:
-        detail = str(error).replace(token, '<redacted>')
+        detail = '<redacted>'
         logger.error('DIAG_ERROR | instance=%s | update=%s | type=%s | detail=%s',
                      DIAG_INSTANCE, getattr(update, 'update_id', None),
                      type(error).__name__, detail)

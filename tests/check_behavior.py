@@ -19,7 +19,7 @@ async def collect():
             raise RuntimeError("Network disabled")
 
     sys.addaudithook(guard)
-    sys.path[:0] = [str(Path.cwd()), str(ROOT / "tests")]
+    sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / "tests")]
     import pytest
     import conftest as fixtures
     from conftest import bot
@@ -52,7 +52,8 @@ async def collect():
                     query = case.pool.query
 
                     def trace(sql, *args):
-                        statements.append((sql, args))
+                        if "moderation_jobs" not in sql:
+                            statements.append((sql, args))
                         return query(sql, *args)
 
                     case.pool.query = trace
@@ -67,7 +68,15 @@ async def collect():
                         case.msg.quote = SimpleNamespace(text=quote) if quote else None
                         case.update.update_id = case.msg.message_id = row["id"]
                         await case.process()
-                        await case.process()  # duplicate delivery
+                        # Compare first processing directly. The inbox now rejects a duplicate
+                        # before reading roles or inserting a legacy claim.
+                        n_sql = len(statements)
+                        n_calls = len(calls.mock_calls)
+                        await case.process()
+                        assert all(call[0] == "telegram.get_chat_member" for call in calls.mock_calls[n_calls:])
+                        assert all("INSERT INTO moderation_updates" in sql for sql, _ in statements[n_sql:])
+                        del statements[n_sql:]
+                        del calls.mock_calls[n_calls:]
                         steps.append(([str(call) for call in calls.mock_calls], dict(case.member()),
                                       case.post.await_count, len(case.tasks)))
                         calls.reset_mock()
@@ -87,7 +96,8 @@ async def collect():
         conn = MagicMock()
         conn.execute = AsyncMock()
         await bot.migrate_schema(conn)
-        traces[f"migration/{dry}"] = conn.execute.await_args_list
+        traces[f"migration/{dry}"] = [call for call in conn.execute.await_args_list
+                                      if "moderation_jobs" not in call.args[0]]
     print(json.dumps(traces, default=lambda timestamp: timestamp.isoformat()))
 
 
@@ -99,7 +109,7 @@ def snapshot(folder):
 
 def compare():
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("bot.py", "ai_support.py", "config/__init__.py",
+        for name in ("bot.py", "ai_support.py", "tests/conftest.py", "config/__init__.py",
                      "config/settings.py", "config/constants.py"):
             path = Path(tmp) / name
             path.parent.mkdir(exist_ok=True)
@@ -107,6 +117,34 @@ def compare():
         before = snapshot(tmp)
     after = snapshot(ROOT)
     for key in before:
+        if key.startswith(("local/", "simulation/", "failure/")):
+            # Only intended local policy corrections may change the ladder.
+            expected = {23, 24, 26, 27, 30, 31, 33, 34, 38, 41, 43, 44, 45, 46, 47,
+                        48, 49, 50, 52, 54, 55, 56, 57, 58, 59, 60, 70, 77, 78, 80, 81,
+                        82, 84, 87, 89, 91, 92, 93, 94, 96, 97, 98, 100}
+
+            def hits(snapshot):
+                if key.startswith("simulation/"):
+                    return {i for i, (sql, _) in enumerate_steps(snapshot)
+                            if "UPDATE moderation_simulation" in sql}
+                return {i for i, (calls, *_) in enumerate(snapshot[0], 1)
+                        if any("delete()" in c for c in calls)}
+
+            def enumerate_steps(snapshot):
+                i = 0
+                for sql, params in snapshot[2]:
+                    if "INSERT INTO moderation_updates" in sql:
+                        i = params[1]
+                    yield i, (sql, params)
+
+            a, b = hits(before[key]), hits(after[key])
+            assert a - b == {81,82,84,87,89} and a ^ b == expected, (key, a-b, b-a)
+            assert before[key][1]["moderation_updates"] == after[key][1]["moderation_updates"]
+            if not key.startswith("simulation/"):
+                assert [row["message_id"] for row in after[key][1]["moderation_history"]] == sorted(b)
+                assert after[key][0][-1][1]["total_violations"] == len(b)
+            print(key, "100 events, verified local policy changes", len(a), "->", len(b))
+            continue
         if before[key] != after[key]:
             raise SystemExit(f"Mismatch in {key}")
         print(key, "SQL sequence identical" if key.startswith("migration") else "100 events + duplicates identical")

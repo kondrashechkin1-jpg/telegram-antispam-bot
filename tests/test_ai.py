@@ -124,11 +124,13 @@ async def test_budget_stop_uses_rules(ai, monkeypatch):
     assert ai.history()[0]["ai_confidence"] is None
 
 
-async def test_low_confidence_current_behavior(ai):
+async def test_low_confidence_does_not_penalize_greeting(ai):
     ai.msg.text = "Добрый день"
     ai.verdict(confidence=0.12)
     await ai.process()
-    assert ai.history()[0]["decision_source"] == "ai"
+    assert not ai.history()
+    ai.msg.delete.assert_not_awaited()
+    assert ai.member()["total_violations"] == 0
 
 
 async def test_confidence_saved(ai):

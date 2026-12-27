@@ -26,3 +26,8 @@ HEARTBEAT_SECONDS = 60
 
 DB_POOL_MIN_SIZE = 1
 DB_POOL_MAX_SIZE = 3
+
+# Operational guardrails, not calibrated probabilities.
+AI_VIOLATION_MIN = 0.85
+AI_MUTE_MIN = 0.90
+AI_BAN_MIN = 0.95

@@ -6,7 +6,7 @@ from config import constants
 from services.diagnostics import DIAG_INSTANCE
 
 from .context import build_message_context
-from .heuristics import assess
+from .heuristics import assess, fallback
 from .policy import effective_newcomer
 
 logger = logging.getLogger(__name__)
@@ -66,13 +66,18 @@ async def decide(cfg, update, context, body, record):
             context.application.create_task(
                 ai_shadow_check(cfg, message, body, update.update_id, context.application),
                 update=update)
-        if ai_result is not None:
+        if ai_result is not None and ai_result["confidence"] < constants.AI_VIOLATION_MIN:
+            logger.info("AI_UNCERTAIN update=%s", update.update_id)
+            ai_result = None
+        if ai_result is None:
+            suspicious = fallback(message, body, old, obvious_ad, suspicious, cfg.AI_MODERATION_ENABLED)
+        else:
             source = 'ai'
             suspicious, quote_only = interpret_ai(ai_result, ai_context, update.update_id)
             reasons = ('ai: ' + ai_result['reason'])[:constants.HISTORY_REASON_CHARS]
     logger.info('DIAG_DECISION | instance=%s | update=%s | score=%s | suspicious=%s | '
-                'quote_only=%s | source=%s | %s',
-                DIAG_INSTANCE, update.update_id, score, suspicious, quote_only, source, reasons)
+                'quote_only=%s | source=%s',
+                DIAG_INSTANCE, update.update_id, score, suspicious, quote_only, source)
     plan = "delete_quote" if quote_only else "violation" if suspicious else "allow"
     return Decision(source, reasons, ai_result['confidence'] if ai_result is not None else None,
                     newcomer, score, obvious_ad, plan)

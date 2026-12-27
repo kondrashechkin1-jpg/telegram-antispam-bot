@@ -16,5 +16,5 @@ async def cleanup_history_loop(app):
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception('History cleanup failed')
+            logger.error('History cleanup failed')
         await asyncio.sleep(constants.CLEANUP_INTERVAL_SECONDS)
