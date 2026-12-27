@@ -19,6 +19,25 @@ async def enqueue(pool, chat, uid, message, dry, payload):
             chat, uid, message, dry, json.dumps(payload), time.time())
 
 
+def review_evidence(data, previous_stage):
+    """Identifiers and action state, without message text, links or AI reasons."""
+    evidence = {"previous_stage": previous_stage}
+    for field in ("user", "message", "history_id"):
+        value = data.get(field)
+        if type(value) is int and 0 < value < 2**63:
+            evidence[field] = value
+    decision = data.get("decision")
+    if isinstance(decision, dict):
+        for field in ("planned", "source", "executed", "error"):
+            value = decision.get(field)
+            if isinstance(value, str):
+                # Action names, source and exception classes only; never a
+                # free-form reason or raw Telegram/OpenAI response.
+                if value.isascii() and value.replace("_", "").isalnum() and len(value) <= 64:
+                    evidence[field] = value
+    return evidence
+
+
 @dataclass
 class Job:
     pool: object
@@ -42,7 +61,11 @@ class Job:
                         raise
                     await asyncio.sleep(0.25 * 2**attempt)
         release = delay is not None or stage in TERMINAL
-        payload = {} if stage in TERMINAL else self.data
+        # Retain only minimal evidence for an unresolved action. Keeping the full
+        # message would expose unnecessary chat contents in an incident archive;
+        # dropping everything would make manual review impossible.
+        payload = (review_evidence(self.data, self.stage) if stage == "review"
+                   else {} if stage == "done" else self.data)
         updated = await conn.fetchval("""UPDATE moderation_jobs SET stage=$4,payload=$5,
             due=$6,token=$7 WHERE chat_id=$1 AND update_id=$2 AND token=$3
             RETURNING update_id""", self.chat, self.uid, self.token, stage, json.dumps(payload),
