@@ -45,6 +45,7 @@ from moderation.context import extract_links as extract_links
 from moderation.policy import action_for as action_for
 from moderation.policy import active_regular_violations as active_regular_violations
 from services import diagnostics
+from services import admin_cache
 from services.diagnostics import (
     DIAG_INSTANCE,
     DiagnosticRequest,
@@ -118,6 +119,7 @@ async def init_db(app):
     logger.info('PostgreSQL connected | DRY_RUN=%s | TEST_ADMINS=%s', DRY_RUN, TEST_ADMINS)
     if AI_MODERATION_ENABLED or AI_SHADOW_ENABLED:
         await available(app, AI_MODEL, OPENAI_API_KEY)
+    await admin_cache.start(app, ALLOWED_CHAT_ID)
     logger.info('DIAG_READY | instance=%s | bot_id=%s | username=%s | chat=%s | '
                 'DRY_RUN=%s | TEST_ADMINS=%s', DIAG_INSTANCE, app.bot.id,
                 app.bot.username, ALLOWED_CHAT_ID, DRY_RUN, TEST_ADMINS)
@@ -126,7 +128,7 @@ async def init_db(app):
 
 
 async def close_db(app):
-    for task_name in ('diag_heartbeat', 'history_cleanup'):
+    for task_name in ('diag_heartbeat', 'history_cleanup', admin_cache.REFRESH_TASK_KEY):
         task = app.bot_data.pop(task_name, None)
         if task:
             task.cancel()
