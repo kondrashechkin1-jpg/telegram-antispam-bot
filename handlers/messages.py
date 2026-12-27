@@ -2,13 +2,13 @@
 import logging
 
 from telegram import Update
-from telegram.constants import ChatMemberStatus
 from telegram.ext import ContextTypes
 
 from database import members
 from moderation.decision import decide
 from moderation.enforcement import execute
 from services.diagnostics import DIAG_INSTANCE
+from services import admin_cache
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +23,9 @@ async def check_message(cfg, update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     decision = None
     try:
-        logger.info('DIAG_STAGE | instance=%s | update=%s | stage=get_chat_member',
+        logger.info('DIAG_STAGE | instance=%s | update=%s | stage=admin_cache',
                     DIAG_INSTANCE, update.update_id)
-        member = await context.bot.get_chat_member(chat.id, user.id)
-        is_admin = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+        is_admin = await admin_cache.is_admin(update, context)
         if is_admin and not cfg.TEST_ADMINS:
             logger.info('DIAG_SKIP | instance=%s | update=%s | reason=admin_exempt',
                         DIAG_INSTANCE, update.update_id)
