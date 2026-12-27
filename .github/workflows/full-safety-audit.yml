@@ -15,7 +15,26 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-test.txt pgserver==0.1.4
+        run: pip install -r requirements.txt -r requirements-test.txt
+      - name: Prepare PostgreSQL binaries for the existing test script
+        run: |
+          if ! find /usr/lib/postgresql -path '*/bin/initdb' -print -quit 2>/dev/null | grep -q .; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql
+          fi
+          python - <<'PY'
+          import pathlib, sysconfig
+          roots = sorted((pathlib.Path('/usr/lib/postgresql')).glob('*/bin'), key=lambda p: int(p.parent.name))
+          roots = [p for p in roots if (p / 'initdb').exists() and (p / 'pg_ctl').exists()]
+          assert roots, 'PostgreSQL server binary not found'
+          tools = pathlib.Path(sysconfig.get_path('purelib')) / 'pgserver' / 'pginstall' / 'bin'
+          tools.mkdir(parents=True, exist_ok=True)
+          for executable in ('initdb', 'pg_ctl'):
+              wrapper = tools / executable
+              wrapper.write_text('#!/bin/sh\\nexec '+str(roots[-1] / executable)+' "$@"\\n')
+              wrapper.chmod(0o755)
+          print('PostgreSQL test binary prepared from', roots[-1])
+          PY
       - name: Check Python syntax
         run: python -m compileall -q bot.py ai config database handlers moderation services evaluation tests
       - name: Run all pytest checks with warnings elevated
