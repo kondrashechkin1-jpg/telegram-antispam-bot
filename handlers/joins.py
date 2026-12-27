@@ -5,6 +5,7 @@ from telegram.constants import ChatMemberStatus
 from telegram.ext import ContextTypes
 
 from database.members import save_join
+from services import admin_cache
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +14,8 @@ async def joined(cfg, update: Update, context: ContextTypes.DEFAULT_TYPE):
     change = update.chat_member
     if not change or change.chat.id != cfg.ALLOWED_CHAT_ID:
         return
+    # Promotions/demotions also arrive when both old and new statuses are active.
+    admin_cache.track_member_change(cfg.ALLOWED_CHAT_ID, update, context)
     active = {ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER,
               ChatMemberStatus.RESTRICTED}
     before, after = change.old_chat_member.status, change.new_chat_member.status
