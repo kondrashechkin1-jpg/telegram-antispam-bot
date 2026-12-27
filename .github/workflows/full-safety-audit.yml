@@ -9,12 +9,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
       - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-test.txt
+        run: pip install -r requirements.txt -r requirements-test.txt pgserver==0.1.4
       - name: Check Python syntax
         run: python -m compileall -q bot.py ai config database handlers moderation services evaluation tests
-      - name: Run all pytest checks
-        run: python -m pytest -q
+      - name: Run all pytest checks with warnings elevated
+        run: python -m pytest -q -W error
+      - name: Compare config to baseline
+        run: python tests/check_config_equivalence.py
+      - name: Compare handler traces to baseline
+        run: python tests/check_behavior.py
+      - name: Replay evaluation offline
+        run: python -m evaluation.run offline --out "$(mktemp -d)"
+      - name: Validate PostgreSQL migrations and concurrency
+        run: PYTHONPATH=. python tests/check_postgres.py
