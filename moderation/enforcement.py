@@ -1,9 +1,9 @@
-"""Checkpoint intent before Telegram writes. Only explicit refusals are retryable."""
+"""Checkpoint intent before Telegram writes. Only explicit refusals and one timeout on the same deletion are retryable."""
 import logging
 from dataclasses import asdict
 
 from telegram import ChatPermissions
-from telegram.error import BadRequest, Forbidden, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
 from database import history, jobs
 from services.admin_cache import ADMIN_IDS_KEY
@@ -35,12 +35,24 @@ async def write(job, app, decision, stage, operation):
     await job.save(stage)
     try:
         await operation()
+        if stage == "deleting" and job.data.get("delete_timeout_retried"):
+            decision.error = None
         return True
     except Exception as exc:
         decision.error = type(exc).__name__
         logger.error("TELEGRAM_WRITE update=%s stage=%s error=%s", job.uid, stage, decision.error,
                      exc_info=(RuntimeError, RuntimeError(decision.error), None))
-        if isinstance(exc, RetryAfter) and job.attempts < 5:
+        job.data["decision"] = asdict(decision)
+        if (stage == "deleting" and isinstance(exc, TimedOut)
+                and job.attempts < 6 and not job.data.get("delete_timeout_retried")):
+            # Repeating deletion of the same chat/message cannot duplicate a
+            # sanction. Recheck roles and newer edits on recovery. An ambiguous
+            # or not-found retry still requires manual review.
+            job.data["delete_timeout_retried"] = True
+            logger.warning("DELETE_RETRY update=%s", job.uid)
+            await job.save(previous, delay=5)
+            await incident(app, "telegram")
+        elif isinstance(exc, RetryAfter) and job.attempts < 5:
             seconds = exc.retry_after
             if hasattr(seconds, "total_seconds"):
                 seconds = seconds.total_seconds()
@@ -75,7 +87,7 @@ async def execute(cfg, update, context, is_admin, decision, job):
     if job.stage == "ready":
         if await jobs.superseded(job):
             return await review(job, app)
-        if not await write(job, app, decision, "deleting", message.delete):
+        if not await write(job, app, decision, "deleting", lambda: message.delete(read_timeout=15.0)):
             return
         decision.executed = "delete"
         job.data["decision"] = asdict(decision)
