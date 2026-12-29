@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from telegram import Update
-from telegram.error import Forbidden, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 
 import bot
 from database import jobs, history
@@ -66,7 +66,7 @@ async def test_low_confidence_independent_spam(ai):
     assert ai.history()[0]["decision_source"] == "heuristic"
 
 
-@pytest.mark.parametrize("stage", ["delete", "notice", "ban", "mute"])
+@pytest.mark.parametrize("stage", ["notice", "ban", "mute"])
 async def test_unknown_write_never_reissued(case, stage, caplog):
     if stage == "ban":
         await bot.save_join(-100, 42, case.now, case.pool)
@@ -307,3 +307,103 @@ async def test_queue_routes_actual_ptb_update(case):
     assert state(case) == "done"
     case.tg.delete_message.assert_awaited_once()
     assert len(case.history()) == 1
+
+
+async def test_delete_timeout_recovers_without_second_ai_call(ai):
+    ai.msg.delete.side_effect = [TimedOut("private"), True]
+    await ai.process()
+    assert state(ai) == "ready"
+    assert not ai.history()
+    await ai.process()
+    ai.msg.delete.assert_awaited_once_with(read_timeout=15.0)
+    expire(ai)
+    await ai.process()
+    assert state(ai) == "done"
+    assert ai.msg.delete.await_count == 2
+    ai.post.assert_awaited_once()
+    assert ai.member()["message_count"] == ai.member()["total_violations"] == len(ai.history()) == 1
+    await ai.process()
+    assert ai.msg.delete.await_count == 2
+
+
+@pytest.mark.parametrize("second_error", [TimedOut(), BadRequest("Message to delete not found")])
+async def test_delete_timeout_retry_inconclusive(case, second_error):
+    case.msg.delete.side_effect = [TimedOut(), second_error]
+    await case.process()
+    assert state(case) == "ready"
+    expire(case)
+    await case.process()
+    assert state(case) == "review"
+    expire(case)
+    await case.process()
+    assert case.msg.delete.await_count == 2
+    assert not case.history()
+    case.tg.ban_chat_member.assert_not_awaited()
+    case.tg.restrict_chat_member.assert_not_awaited()
+
+
+async def test_delete_timeout_newer_edit_prevents_retry(case):
+    case.msg.delete.side_effect = TimedOut()
+    await case.process()
+    assert state(case) == "ready"
+    case.update.update_id += 1
+    case.msg.text = "Исправлено"
+    await case.process()
+    case.update.update_id -= 1
+    expire(case)
+    await case.process()
+    assert state(case) == "review"
+    case.msg.delete.assert_awaited_once()
+    assert not case.history()
+
+
+async def test_delete_timeout_admin_promotion_prevents_retry(case):
+    case.msg.delete.side_effect = TimedOut()
+    await case.process()
+    assert state(case) == "ready"
+    case.ctx.application.bot_data["admin_ids"] = {42}
+    expire(case)
+    await case.process()
+    assert state(case) == "review"
+    case.msg.delete.assert_awaited_once()
+
+
+async def test_delete_timeout_background_recovery(case, monkeypatch):
+    case.msg.delete.side_effect = TimedOut()
+    await case.process()
+    expire(case)
+    async def fetch(sql, *args):
+        return case.pool.query(sql, *args).fetchall()
+    monkeypatch.setattr(case.pool, "fetch", fetch, raising=False)
+    from handlers.messages import recover
+    await recover(bot._runtime(), case.ctx.application)
+    case.tg.delete_message.assert_awaited_once_with(-100, 5, read_timeout=15.0)
+    assert state(case) == "done"
+    assert len(case.history()) == 1
+
+
+async def test_crash_in_deleting_remains_manual_review(case):
+    await inbox.persist(bot._runtime(), case.pool, case.update)
+    job = await jobs.acquire(case.pool, -100, 7, False)
+    await job.save("deleting")
+    expire(case)
+    await case.process()
+    assert state(case) == "review"
+    case.msg.delete.assert_not_awaited()
+
+
+async def test_repeat_spam_timeout_respects_ai_ban_threshold(ai):
+    await bot.save_join(-100, 42, ai.now, ai.pool)
+    ai.verdict(confidence=.91)
+    await ai.process()
+    ai.update.update_id += 1
+    ai.msg.message_id += 1
+    ai.msg.delete.side_effect = [TimedOut(), True]
+    await ai.process()
+    assert state(ai) == "ready"
+    expire(ai)
+    await ai.process()
+    assert state(ai) == "done"
+    assert ai.post.await_count == 2
+    ai.tg.ban_chat_member.assert_not_awaited()
+    assert ai.member()["newcomer_violations"] == 1
