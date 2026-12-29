@@ -7,6 +7,8 @@ async def test_review_keeps_identifiers_but_not_message_contents(case):
     case.msg.text = "Быстрые деньги секретное сообщение"
     case.msg.delete.side_effect = TimedOut("private-provider-message")
     await case.process()
+    case.pool.query("UPDATE moderation_jobs SET due=0")
+    await case.process()
     row = case.pool.query("SELECT stage,payload FROM moderation_jobs WHERE update_id=?", 7).fetchone()
     data = json.loads(row["payload"])
     assert row["stage"] == "review"
